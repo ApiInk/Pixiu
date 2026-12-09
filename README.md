@@ -122,17 +122,17 @@ dotnet new pixiu-demo -n MyPixiuDemo
 
 ## Package Matrix (Lock-Step `1.3.0` · 9 Packages · `net10.0` + `net11.0`)
 
-| # | NuGet PackageId | TFMs | Role & Contents | AOT |
-| ---: | :--- | :---: | :--- | :---: |
-| 0 | [**`Pixiu`**](https://www.nuget.org/packages/Pixiu) *(One-Stop Bundle)* | `net10.0;net11.0` | **Pure-AOT All-in-One**: Transitively includes `Core` + `Gateway` + `Battle` + `Client` + `Protobuf.Bindings` + `Generators` (0 Orleans/Protobuf runtime deps) | ✅ |
-| 1 | [**`Pixiu.Core`**](https://www.nuget.org/packages/Pixiu.Core) | `net10.0;net11.0` | Transport (`TCP`/`UDP`/clean-room `KCP`/`WS(S)`), frame codec/AEAD/ECDH-HKDF, `InternalRpc`, OpenTelemetry/AdminHttp/audit, cluster routing, `Snowflake` leases, WAL + `AdoNetTransactionalInbox`, algorithms & scheduling + `Pixiu.Generators` | ✅ |
-| 2 | [**`Pixiu.Gateway`**](https://www.nuget.org/packages/Pixiu.Gateway) | `net10.0;net11.0` | Multi-protocol dual-plane edge gateway, `HmacTicketGatewayAuthenticator`, login queue, maintenance drain & auto-discovery | ✅ |
-| 3 | [**`Pixiu.Battle`**](https://www.nuget.org/packages/Pixiu.Battle) | `net10.0;net11.0` | Sparse-Set ECS, Dual-Ring AOI (all observer kinds), 3-tier causal sync, GAS-Lite pipeline, combat primitives & A* anti-cheat | ✅ |
-| 4 | [**`Pixiu.Outer.Abstractions`**](https://www.nuget.org/packages/Pixiu.Outer.Abstractions) | `net10.0;net11.0` | Orleans 10 Grain contracts, `IClusterDirectoryStateStore` & `AdoNetTransactionalSettlementProcessorBase` | JIT |
-| 5 | [**`Pixiu.Outer.Orleans`**](https://www.nuget.org/packages/Pixiu.Outer.Orleans) | `net10.0;net11.0` | `OuterIngressServer`, foundation Grains, `OrleansWorkerIdLeaseProvider` & `InMemoryOnlineRoleTracker` | JIT |
-| 6 | [**`Pixiu.Client`**](https://www.nuget.org/packages/Pixiu.Client) | `net10.0;net11.0` | Zero-reflection C# client SDK (`AuthenticateWithTicketAsync` ECDH+AEAD, `RequestAsync`, queue callbacks & 15s auto-reconnect) | ✅ |
-| 7 | [**`Pixiu.Protobuf.Bindings`**](https://www.nuget.org/packages/Pixiu.Protobuf.Bindings) | `net10.0;net11.0` | MSBuild pre-compile zero-drift `.proto` / `.desc` / `pixiu.proto.json` -> `[assembly: PixiuMessage]` generator (bundled in `Pixiu`) | ✅ |
-| 8 | [**`Pixiu.Templates`**](https://www.nuget.org/packages/Pixiu.Templates) | Template | `dotnet new` templates: `pixiu-demo`, `pixiu-gateway`, `pixiu-battle`, `pixiu-outer` | — |
+| # | NuGet PackageId | NuGet | TFMs | Role & Contents | AOT |
+| ---: | :--- | :---: | :---: | :--- | :---: |
+| 0 | [**`Pixiu`**](https://www.nuget.org/packages/Pixiu) *(One-Stop Bundle)* | [![NuGet](https://img.shields.io/nuget/v/Pixiu.svg)](https://www.nuget.org/packages/Pixiu) | `net10.0;net11.0` | **Pure-AOT All-in-One**: Transitively includes `Core` + `Gateway` + `Battle` + `Client` + `Protobuf.Bindings` + `Generators` (0 Orleans/Protobuf runtime deps) | ✅ |
+| 1 | [**`Pixiu.Core`**](https://www.nuget.org/packages/Pixiu.Core) | [![NuGet](https://img.shields.io/nuget/v/Pixiu.Core.svg)](https://www.nuget.org/packages/Pixiu.Core) | `net10.0;net11.0` | Transport (`TCP`/`UDP`/clean-room `KCP`/`WS(S)`), frame codec/AEAD/ECDH-HKDF, `InternalRpc`, OpenTelemetry/AdminHttp/audit, cluster routing, `Snowflake` leases, WAL + `AdoNetTransactionalInbox`, algorithms & scheduling + `Pixiu.Generators` | ✅ |
+| 2 | [**`Pixiu.Gateway`**](https://www.nuget.org/packages/Pixiu.Gateway) | [![NuGet](https://img.shields.io/nuget/v/Pixiu.Gateway.svg)](https://www.nuget.org/packages/Pixiu.Gateway) | `net10.0;net11.0` | Multi-protocol dual-plane edge gateway, `HmacTicketGatewayAuthenticator`, login queue, maintenance drain & auto-discovery | ✅ |
+| 3 | [**`Pixiu.Battle`**](https://www.nuget.org/packages/Pixiu.Battle) | [![NuGet](https://img.shields.io/nuget/v/Pixiu.Battle.svg)](https://www.nuget.org/packages/Pixiu.Battle) | `net10.0;net11.0` | Sparse-Set ECS, Dual-Ring AOI (all observer kinds), 3-tier causal sync, GAS-Lite pipeline, combat primitives & A* anti-cheat | ✅ |
+| 4 | [**`Pixiu.Outer.Abstractions`**](https://www.nuget.org/packages/Pixiu.Outer.Abstractions) | [![NuGet](https://img.shields.io/nuget/v/Pixiu.Outer.Abstractions.svg)](https://www.nuget.org/packages/Pixiu.Outer.Abstractions) | `net10.0;net11.0` | Orleans 10 Grain contracts, `IClusterDirectoryStateStore` & `AdoNetTransactionalSettlementProcessorBase` | JIT |
+| 5 | [**`Pixiu.Outer.Orleans`**](https://www.nuget.org/packages/Pixiu.Outer.Orleans) | [![NuGet](https://img.shields.io/nuget/v/Pixiu.Outer.Orleans.svg)](https://www.nuget.org/packages/Pixiu.Outer.Orleans) | `net10.0;net11.0` | `OuterIngressServer`, foundation Grains, `OrleansWorkerIdLeaseProvider` & `InMemoryOnlineRoleTracker` | JIT |
+| 6 | [**`Pixiu.Client`**](https://www.nuget.org/packages/Pixiu.Client) | [![NuGet](https://img.shields.io/nuget/v/Pixiu.Client.svg)](https://www.nuget.org/packages/Pixiu.Client) | `net10.0;net11.0` | Zero-reflection C# client SDK (`AuthenticateWithTicketAsync` ECDH+AEAD, `RequestAsync`, queue callbacks & 15s auto-reconnect) | ✅ |
+| 7 | [**`Pixiu.Protobuf.Bindings`**](https://www.nuget.org/packages/Pixiu.Protobuf.Bindings) | [![NuGet](https://img.shields.io/nuget/v/Pixiu.Protobuf.Bindings.svg)](https://www.nuget.org/packages/Pixiu.Protobuf.Bindings) | `net10.0;net11.0` | MSBuild pre-compile zero-drift `.proto` / `.desc` / `pixiu.proto.json` -> `[assembly: PixiuMessage]` generator (bundled in `Pixiu`) | ✅ |
+| 8 | [**`Pixiu.Templates`**](https://www.nuget.org/packages/Pixiu.Templates) | [![NuGet](https://img.shields.io/nuget/v/Pixiu.Templates.svg)](https://www.nuget.org/packages/Pixiu.Templates) | Template | `dotnet new` templates: `pixiu-demo`, `pixiu-gateway`, `pixiu-battle`, `pixiu-outer` | — |
 
 ---
 
