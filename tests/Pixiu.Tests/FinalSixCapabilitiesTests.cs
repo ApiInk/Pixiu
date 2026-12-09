@@ -386,7 +386,11 @@ public sealed class FinalSixCapabilitiesTests
         Assert.Equal(16, auth.ReconnectToken.Length);
 
         await tcpClient.SendHeartbeatAsync();
-        SpinWait.SpinUntil(() => tcpClient.LastRttMs > 0, millisecondsTimeout: 500);
+        var rttDeadline = Stopwatch.StartNew();
+        while (tcpClient.LastRttMs <= 0 && rttDeadline.ElapsedMilliseconds < 3000)
+        {
+            await Task.Delay(10);
+        }
         Assert.True(tcpClient.LastRttMs > 0, "Expected non-zero RTT measurement after HeartbeatRes roundtrip.");
 
         // 下发超过压缩阈值（64B）的重复载荷，验证客户端自动透明解压
@@ -399,7 +403,11 @@ public sealed class FinalSixCapabilitiesTests
 
         // 模拟意外断线后用保存的 16 字节令牌无缝重连
         await tcpClient.DisconnectAsync();
-        await Task.Delay(80);
+        var holdDeadline = Stopwatch.StartNew();
+        while ((gw.SessionHold?.ActiveHeldCount ?? 0) < 1 && holdDeadline.ElapsedMilliseconds < 2000)
+        {
+            await Task.Delay(10);
+        }
         var resumed = await tcpClient.ReconnectTcpAsync("127.0.0.1", tcpEp.Port);
         Assert.True(resumed.Success);
         Assert.True(resumed.RouteVersion >= 1);
