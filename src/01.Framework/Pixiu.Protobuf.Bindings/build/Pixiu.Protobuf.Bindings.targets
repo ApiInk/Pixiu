@@ -1,0 +1,85 @@
+<Project>
+  <!-- 1. 若项目使用 Grpc.Tools (@(Protobuf))，自动注入 pixiu/options.proto 的 import 搜索目录并以 internal 可见性参与 protoc 编译 -->
+  <Target Name="_PixiuConfigureProtobufImports"
+          BeforeTargets="Protobuf_PrepareCompileOptions;Protobuf_Compile"
+          Condition="'$(PixiuProtobufBindingsEnabled)' == 'true' and '@(Protobuf)' != '' and Exists('$(PixiuProtobufOptionsProtoFile)')">
+    <ItemGroup>
+      <Protobuf Update="@(Protobuf)">
+        <AdditionalImportDirs Condition="'%(Protobuf.AdditionalImportDirs)' == ''">$(PixiuProtobufIncludeDir)</AdditionalImportDirs>
+        <AdditionalImportDirs Condition="'%(Protobuf.AdditionalImportDirs)' != ''">%(Protobuf.AdditionalImportDirs);$(PixiuProtobufIncludeDir)</AdditionalImportDirs>
+      </Protobuf>
+      <Protobuf Include="$(PixiuProtobufOptionsProtoFile)"
+                Condition="'$(PixiuAutoCompileOptionsProto)' == 'true'"
+                ProtoRoot="$(PixiuProtobufIncludeDir)"
+                Access="Internal"
+                GrpcServices="None"
+                Visible="false" />
+    </ItemGroup>
+  </Target>
+
+  <!-- 2. 在 CoreCompile (csc.exe) 启动前收集 .proto / .desc / pixiu.proto.json，生成 obj/.../PixiuProtobufBindings.g.cs 并注入 @(Compile) -->
+  <Target Name="PixiuGenerateProtobufBindings"
+          AfterTargets="Protobuf_Compile"
+          BeforeTargets="CoreCompile"
+          Condition="'$(PixiuProtobufBindingsEnabled)' == 'true' and Exists('$(PixiuProtobufBindingsToolDll)')">
+
+    <ItemGroup>
+      <_PixiuAllProtoFiles Remove="@(_PixiuAllProtoFiles)" />
+      <_PixiuAllDescriptorFiles Remove="@(_PixiuAllDescriptorFiles)" />
+      <_PixiuAllMapFiles Remove="@(_PixiuAllMapFiles)" />
+
+      <_PixiuAllProtoFiles Include="@(Protobuf->'%(FullPath)')"
+                           Condition="'%(Protobuf.FullPath)' != '$(PixiuProtobufOptionsProtoFile)'" />
+      <_PixiuAllProtoFiles Include="@(PixiuProto->'%(FullPath)')" />
+      <_PixiuAllProtoFiles Include="@(AdditionalFiles->'%(FullPath)')"
+                           Condition="'%(AdditionalFiles.Extension)' == '.proto' and '%(AdditionalFiles.FullPath)' != '$(PixiuProtobufOptionsProtoFile)'" />
+
+      <_PixiuAllDescriptorFiles Include="@(PixiuProtoDescriptor->'%(FullPath)')" />
+      <_PixiuAllDescriptorFiles Include="@(AdditionalFiles->'%(FullPath)')"
+                                Condition="'%(AdditionalFiles.Extension)' == '.desc'" />
+
+      <_PixiuAllMapFiles Include="@(PixiuProtoMap->'%(FullPath)')" />
+      <_PixiuAllMapFiles Include="@(AdditionalFiles->'%(FullPath)')"
+                         Condition="'%(AdditionalFiles.Filename)%(AdditionalFiles.Extension)' == 'pixiu.proto.json'" />
+    </ItemGroup>
+
+    <PropertyGroup>
+      <_PixiuHasBindingInputs>false</_PixiuHasBindingInputs>
+      <_PixiuHasBindingInputs Condition="'@(_PixiuAllProtoFiles)' != '' or '@(_PixiuAllDescriptorFiles)' != '' or '@(_PixiuAllMapFiles)' != ''">true</_PixiuHasBindingInputs>
+      <_PixiuBindingsOutDir>$(MSBuildProjectDirectory)\$(IntermediateOutputPath)</_PixiuBindingsOutDir>
+      <_PixiuBindingsOutDir Condition="$([System.IO.Path]::IsPathRooted('$(IntermediateOutputPath)'))">$(IntermediateOutputPath)</_PixiuBindingsOutDir>
+      <_PixiuBindingsOutputFile>$([System.IO.Path]::GetFullPath('$(_PixiuBindingsOutDir)PixiuProtobufBindings.g.cs'))</_PixiuBindingsOutputFile>
+      <_PixiuBindingsRspFile>$([System.IO.Path]::GetFullPath('$(_PixiuBindingsOutDir)PixiuProtobufBindings.rsp'))</_PixiuBindingsRspFile>
+      <_PixiuDotNetHost Condition="'$(DOTNET_HOST_PATH)' != ''">$(DOTNET_HOST_PATH)</_PixiuDotNetHost>
+      <_PixiuDotNetHost Condition="'$(_PixiuDotNetHost)' == ''">dotnet</_PixiuDotNetHost>
+    </PropertyGroup>
+
+    <MakeDir Directories="$(_PixiuBindingsOutDir)"
+             Condition="'$(_PixiuHasBindingInputs)' == 'true'" />
+
+    <ItemGroup Condition="'$(_PixiuHasBindingInputs)' == 'true'">
+      <_PixiuRspLines Remove="@(_PixiuRspLines)" />
+      <_PixiuRspLines Include="--out=$(_PixiuBindingsOutputFile)" />
+      <_PixiuRspLines Include="--module=$(PixiuProtocolModule)" Condition="'$(PixiuProtocolModule)' != ''" />
+      <_PixiuRspLines Include="@(_PixiuAllProtoFiles->'--proto=%(Identity)')" />
+      <_PixiuRspLines Include="@(_PixiuAllDescriptorFiles->'--descriptor=%(Identity)')" />
+      <_PixiuRspLines Include="@(_PixiuAllMapFiles->'--map=%(Identity)')" />
+    </ItemGroup>
+
+    <WriteLinesToFile File="$(_PixiuBindingsRspFile)"
+                      Lines="@(_PixiuRspLines)"
+                      Overwrite="true"
+                      Encoding="UTF-8"
+                      Condition="'$(_PixiuHasBindingInputs)' == 'true'" />
+
+    <Exec Command="&quot;$(_PixiuDotNetHost)&quot; &quot;$(PixiuProtobufBindingsToolDll)&quot; --rsp &quot;$(_PixiuBindingsRspFile)&quot;"
+          Condition="'$(_PixiuHasBindingInputs)' == 'true'" />
+
+    <ItemGroup Condition="'$(_PixiuHasBindingInputs)' == 'true'">
+      <Compile Remove="$(_PixiuBindingsOutputFile)" />
+      <Compile Include="$(_PixiuBindingsOutputFile)" Visible="false" />
+      <FileWrites Include="$(_PixiuBindingsOutputFile)" />
+      <FileWrites Include="$(_PixiuBindingsRspFile)" />
+    </ItemGroup>
+  </Target>
+</Project>

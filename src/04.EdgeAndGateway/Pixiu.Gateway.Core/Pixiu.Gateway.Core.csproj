@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework />
+    <TargetFrameworks>$(PixiuTargetFrameworks)</TargetFrameworks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <PackageId>Pixiu.Gateway</PackageId>
+    <RootNamespace>Pixiu.Gateway.Core</RootNamespace>
+    <AssemblyName>Pixiu.Gateway.Core</AssemblyName>
+    <Description>Pixiu NativeAOT 多协议双平面网关一站式包：内置四协议监听、可插拔帧编解码/压缩/AEAD、开服削峰排队、维护白名单与优雅摘流、AdminHttp 安全运维、自动服务发现与内嵌 Roslyn 源生成器。</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\01.Framework\Pixiu.Core\Pixiu.Core.csproj" PrivateAssets="none" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Pixiu.Tests" />
+  </ItemGroup>
+</Project>

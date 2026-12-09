@@ -1,0 +1,20 @@
+{
+  "NodeId": "outer-1",
+  "ZoneId": 1,
+  "Environment": "dev",
+  "ClusterId": "pixiu-outer-dev",
+  "ServiceId": "PixiuOuterApp",
+  "ClusteringProvider": "Development",
+  "PrimarySiloHost": "",
+  "PrimarySiloPort": 11111,
+  "BindIp": "0.0.0.0",
+  "AdvertisedIp": "127.0.0.1",
+  "RpcPort": 22001,
+  "SiloPort": 11111,
+  "OrleansGatewayPort": 30000,
+  "HeartbeatIntervalSeconds": 5,
+  "ConnectionStrings": {
+    "Postgres": "",
+    "Redis": ""
+  }
+}

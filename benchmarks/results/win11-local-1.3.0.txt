@@ -1,0 +1,160 @@
+# Pixiu v1.3.0 Raw Reproducible Benchmark Output
+TimestampUtc : 2026-12-09T09:55:42Z
+CPU          : Intel(R) Core(TM) i9-14900HX (24 Physical Cores / 32 Logical Processors)
+OS           : Microsoft Windows 11 专业版 (10.0.26300)
+TotalRAM_GB  : 31.6 GB
+DotNetSDK    : 11.0.100
+Topology     : Single-machine loopback (127.0.0.1); client & server share host CPU cores unless noted
+
+======================================================================
+Pixiu .NET 11.0.0 Diagnostic Benchmark | Mode=crc | Cipher=xor | OS=Microsoft Windows 10.0.26300
+Cores=32 | AffinityMask=0xFFFFFFFF | ServerGC=True | GCHeaps=0.0MB
+ISA: SSE4.2=True | PCLMULQDQ=True | AVX2=True | AVX512F=False
+======================================================================
+
+Algorithm                          |   Size |    ns/op |   Throughput |   Checksum
+----------------------------------------------------------------------------------
+System.IO.Hashing.Crc32 (当前使用)     |    64B |     51.8 |      1.15 GB/s | 0x00000000
+纯 C# 查表法 (对比基线)                    |    64B |    109.8 |      0.54 GB/s | 0x00000000
+SSE4.2 硬件指令 CRC32C (单周期)           |    64B |     30.9 |      1.93 GB/s | 0x00000000
+LcgXorPacketCipher (LCG-XOR 混淆)    |    64B |     45.6 |      1.31 GB/s | 0x03..
+AesGcmPacketCipher (AES-256-GCM)   |    64B |    632.0 |      0.09 GB/s | 0x04..
+----------------------------------------------------------------------------------
+System.IO.Hashing.Crc32 (当前使用)     |   512B |     12.4 |     38.39 GB/s | 0x00000000
+纯 C# 查表法 (对比基线)                    |   512B |    811.6 |      0.59 GB/s | 0x00000000
+SSE4.2 硬件指令 CRC32C (单周期)           |   512B |     28.5 |     16.74 GB/s | 0x00000000
+LcgXorPacketCipher (LCG-XOR 混淆)    |   512B |    441.4 |      1.08 GB/s | 0xDC..
+AesGcmPacketCipher (AES-256-GCM)   |   512B |    968.7 |      0.49 GB/s | 0x13..
+----------------------------------------------------------------------------------
+System.IO.Hashing.Crc32 (当前使用)     |  4096B |    133.0 |     28.69 GB/s | 0x00000000
+纯 C# 查表法 (对比基线)                    |  4096B |   7213.7 |      0.53 GB/s | 0x00000000
+SSE4.2 硬件指令 CRC32C (单周期)           |  4096B |    410.7 |      9.29 GB/s | 0x00000000
+LcgXorPacketCipher (LCG-XOR 混淆)    |  4096B |   4603.4 |      0.83 GB/s | 0xF3..
+AesGcmPacketCipher (AES-256-GCM)   |  4096B |   1563.2 |      2.44 GB/s | 0xE9..
+----------------------------------------------------------------------------------
+======================================================================
+Pixiu .NET 11.0.0 Diagnostic Benchmark | Mode=cipher-bench | Cipher=xor | OS=Microsoft Windows 10.0.26300
+Cores=32 | AffinityMask=0xFFFFFFFF | ServerGC=True | GCHeaps=0.0MB
+ISA: SSE4.2=True | PCLMULQDQ=True | AVX2=True | AVX512F=False
+======================================================================
+
+======================================================================
+Pixiu 1.3.0 Cipher Comparison Suite (Loopback InProc, 4s window, 64B payload)
+  - none    : NoOpPacketCipher (14B Header + CRC32, 明文载荷)
+  - xor     : LcgXorPacketCipher (14B Header + CRC32 + LCG-XOR 混淆，非密码学加密)
+  - aes-gcm : HmacTicket + ECDH(P-256)+HKDF + AesGcmPacketCipher (256-bit AEAD + 16B Tag)
+======================================================================
+
+--- [InProc Loopback TCP 500 Conns (64B+14B, CRC32 + Plain/NoOp)] ---
+  建连+鉴权: 63.8 ms | 吞吐: 51,775 QPS (双向 103,550 pkts/s) | 7.70 MB/s
+  RTT 延迟 : Avg=9.52 ms | P50=8.47 ms | P95=18.06 ms | P99=25.70 ms | Max=95.69 ms
+  CPU / GC : 消耗逻辑核=29.22 核 | 4s窗口GC=(2/1/0) | Pause=0.49% | 精确均摊=417 B/往返 | RSS=141.2 MB
+
+--- [InProc Loopback TCP 1000 Conns (64B+14B, CRC32 + Plain/NoOp)] ---
+  建连+鉴权: 181.2 ms | 吞吐: 28,744 QPS (双向 57,488 pkts/s) | 4.28 MB/s
+  RTT 延迟 : Avg=30.63 ms | P50=30.00 ms | P95=49.41 ms | P99=61.04 ms | Max=138.02 ms
+  CPU / GC : 消耗逻辑核=30.55 核 | 4s窗口GC=(0/0/0) | Pause=0.66% | 精确均摊=526 B/往返 | RSS=186.1 MB
+
+--- [InProc Loopback TCP 500 Conns (64B+14B, CRC32 + LCG-XOR(Obfuscation))] ---
+  建连+鉴权: 51.7 ms | 吞吐: 52,440 QPS (双向 104,881 pkts/s) | 7.80 MB/s
+  RTT 延迟 : Avg=9.42 ms | P50=8.03 ms | P95=20.44 ms | P99=28.72 ms | Max=57.78 ms
+  CPU / GC : 消耗逻辑核=29.67 核 | 4s窗口GC=(1/0/0) | Pause=0.57% | 精确均摊=410 B/往返 | RSS=187.7 MB
+
+--- [InProc Loopback TCP 1000 Conns (64B+14B, CRC32 + LCG-XOR(Obfuscation))] ---
+  建连+鉴权: 152.5 ms | 吞吐: 29,145 QPS (双向 58,290 pkts/s) | 4.34 MB/s
+  RTT 延迟 : Avg=32.45 ms | P50=31.09 ms | P95=51.02 ms | P99=62.85 ms | Max=129.01 ms
+  CPU / GC : 消耗逻辑核=30.20 核 | 4s窗口GC=(0/0/0) | Pause=0.63% | 精确均摊=521 B/往返 | RSS=187.3 MB
+
+--- [InProc Loopback TCP 500 Conns (64B+14B, CRC32 + ECDH-HKDF + AES-256-GCM(+16B Tag))] ---
+  建连+鉴权: 993.2 ms | 吞吐: 51,596 QPS (双向 103,191 pkts/s) | 9.25 MB/s
+  RTT 延迟 : Avg=9.55 ms | P50=8.54 ms | P95=17.29 ms | P99=23.86 ms | Max=75.08 ms
+  CPU / GC : 消耗逻辑核=27.89 核 | 4s窗口GC=(1/0/0) | Pause=0.54% | 精确均摊=531 B/往返 | RSS=194.2 MB
+
+--- [InProc Loopback TCP 1000 Conns (64B+14B, CRC32 + ECDH-HKDF + AES-256-GCM(+16B Tag))] ---
+  建连+鉴权: 1718.2 ms | 吞吐: 28,743 QPS (双向 57,486 pkts/s) | 5.15 MB/s
+  RTT 延迟 : Avg=33.73 ms | P50=33.00 ms | P95=50.17 ms | P99=59.25 ms | Max=90.61 ms
+  CPU / GC : 消耗逻辑核=29.77 核 | 4s窗口GC=(1/0/0) | Pause=0.51% | 精确均摊=644 B/往返 | RSS=197.8 MB
+======================================================================
+Pixiu .NET 11.0.0 Diagnostic Benchmark | Mode=ws-bench | Cipher=xor | OS=Microsoft Windows 10.0.26300
+Cores=32 | AffinityMask=0xFFFFFFFF | ServerGC=True | GCHeaps=0.0MB
+ISA: SSE4.2=True | PCLMULQDQ=True | AVX2=True | AVX512F=False
+======================================================================
+
+======================================================================
+Pixiu RFC 6455 WebSocket (ws:// & wss://) Benchmark
+======================================================================
+[ws:// Loopback (200 conns, 64B payload, CRC32+LCG-XOR obfuscation, 4s)]
+  RoundTrips = 424,366 in 4.03s | QPS = 105,276 rt/s (210,551 pkt/s)
+  Latency    = P50 1.59ms | P95 4.08ms | P99 6.87ms
+  WS Metrics = RxPkts=424,582 TxPkts=424,582 RxMB=31.57 TxMB=31.58
+  GC / Mem   = 4s窗口GC=(10/1/0) | 精确均摊=538 B/rt | WorkingSet=135.2 MB
+[wss:// Loopback TLS 1.3 (100 conns, 64B payload, TLS + CRC32+LCG-XOR, 4s)]
+  RoundTrips = 546,437 in 4.02s | QPS = 136,028 rt/s (272,055 pkt/s)
+  Latency    = P50 0.52ms | P95 1.72ms | P99 3.83ms
+  WS Metrics = RxPkts=546,552 TxPkts=546,552 RxMB=40.65 TxMB=40.65
+  GC / Mem   = 4s窗口GC=(4/0/0) | 精确均摊=534 B/rt | WorkingSet=176.9 MB
+[ws:// Outbound Coalesce Burst (200 conns x 100 frames = 20,000 frames)]
+  DrainTime  = 18.71 ms | Rate = 1,068,810 frames/s
+  Coalescing = 20,000 game frames -> 985 WS binary frames (20.30x ratio) | SocketBatches=985
+======================================================================
+Pixiu .NET 11.0.0 Diagnostic Benchmark | Mode=aoi-dense-bench | Cipher=xor | OS=Microsoft Windows 10.0.26300
+Cores=32 | AffinityMask=0xFFFFFFFF | ServerGC=True | GCHeaps=0.0MB
+ISA: SSE4.2=True | PCLMULQDQ=True | AVX2=True | AVX512F=False
+======================================================================
+
+======================================================================
+Pixiu 1.3.0 DualRingGridAoi Extreme Co-Location & Mixed-Observer Benchmark
+  GridCellSize=150, EnterRadius=300, LeaveRadius=380, TickRate=20Hz (50ms budget)
+  Observers: 80% Player + 20% Monster/Pet (non-player observers enabled in 1.3.0)
+======================================================================
+Scenario                                   | Entities | Events/Tick | Avg ms/tick | P99 ms/tick | Alloc B/tick
+------------------------------------------------------------------------------------------------------------
+mapSpread=2000 (Distributed Field)         |      100 |           0 |     0.208ms |     0.761ms |        0.0 B
+mapSpread=2000 (Distributed Field)         |      200 |           0 |     0.463ms |     1.067ms |        0.0 B
+mapSpread=2000 (Distributed Field)         |      500 |           0 |     1.965ms |     3.865ms |        0.0 B
+mapSpread=0 (Extreme 100% Same-Cell)       |      100 |           0 |     0.073ms |     0.170ms |        0.0 B
+mapSpread=0 (Extreme 100% Same-Cell)       |      200 |           0 |     0.271ms |     0.859ms |        0.0 B
+mapSpread=0 (Extreme 100% Same-Cell)       |      500 |           0 |     1.825ms |     3.489ms |        0.0 B
+======================================================================
+Pixiu .NET 11.0.0 Diagnostic Benchmark | Mode=kcp-wan-bench | Cipher=xor | OS=Microsoft Windows 10.0.26300
+Cores=32 | AffinityMask=0xFFFFFFFF | ServerGC=True | GCHeaps=0.0MB
+ISA: SSE4.2=True | PCLMULQDQ=True | AVX2=True | AVX512F=False
+======================================================================
+
+======================================================================
+Pixiu 1.3.0 Clean-Room KCP (PixiuKcpEngine) Weak-Network Benchmark
+  Conns=60 | Duration=4s | Payload=64B | SimRTT=0ms | SimLoss=0.0% (bidirectional)
+======================================================================
+  Completed  = 208,606 round-trips in 4.01s | Throughput = 52,053 rt/s (104,105 pkt/s)
+  RTT        = P50 1.02ms | P95 1.72ms | P99 2.11ms | Max 11.29ms
+  ARQ / Wan  = ClientUdpDatagrams=208,812 | ProxyDropped=0/0
+  GC / Alloc = GC=(4/1/1) | Amortized=1101 B/rt
+======================================================================
+Pixiu .NET 11.0.0 Diagnostic Benchmark | Mode=kcp-wan-bench | Cipher=xor | OS=Microsoft Windows 10.0.26300
+Cores=32 | AffinityMask=0xFFFFFFFF | ServerGC=True | GCHeaps=0.0MB
+ISA: SSE4.2=True | PCLMULQDQ=True | AVX2=True | AVX512F=False
+======================================================================
+
+======================================================================
+Pixiu 1.3.0 Clean-Room KCP (PixiuKcpEngine) Weak-Network Benchmark
+  Conns=60 | Duration=4s | Payload=64B | SimRTT=40ms | SimLoss=12.0% (bidirectional)
+======================================================================
+  Completed  = 2,720 round-trips in 4.01s | Throughput = 679 rt/s (1,358 pkt/s)
+  RTT        = P50 62.60ms | P95 217.15ms | P99 327.63ms | Max 604.24ms
+  ARQ / Wan  = ClientUdpDatagrams=3,574 | ProxyDropped=1,123/9,904
+  GC / Alloc = GC=(0/0/0) | Amortized=4670 B/rt
+======================================================================
+Pixiu .NET 11.0.0 Diagnostic Benchmark | Mode=soak | Cipher=xor | OS=Microsoft Windows 10.0.26300
+Cores=32 | AffinityMask=0xFFFFFFFF | ServerGC=True | GCHeaps=0.0MB
+ISA: SSE4.2=True | PCLMULQDQ=True | AVX2=True | AVX512F=False
+======================================================================
+
+======================================================================
+Pixiu 1.3.0 Continuous Soak Stability Runner (AES-256-GCM + ECDH P-256)
+  Conns=200 | TargetDuration=6s | ReportEvery=2s | Payload=64B
+======================================================================
+ Elapsed |     TotalOps |       QPS |  Heap(MB) |   RSS(MB) |  Handles |   GC(0/1/2) |    B/op | Errors
+--------------------------------------------------------------------------------------------------------
+    2.0s |      202,053 |   100,564 |     41.21 |     108.2 |     1045 |      11/5/3 |     609 |      0
+    4.0s |      420,663 |   109,177 |     51.95 |     111.9 |     1047 |      14/6/3 |     569 |      0
+    6.0s |      638,566 |   109,082 |     28.05 |     113.7 |     1060 |      18/6/3 |     556 |      0

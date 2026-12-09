@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework />
+    <TargetFrameworks>$(PixiuTargetFrameworks)</TargetFrameworks>
+    <OutputType>Exe</OutputType>
+    <RollForward>LatestMajor</RollForward>
+    <PackageId>Pixiu.Protobuf.Bindings</PackageId>
+    <RootNamespace>Pixiu.Protobuf.Bindings</RootNamespace>
+    <AssemblyName>Pixiu.Protobuf.Bindings</AssemblyName>
+    <Description>Pixiu 编译期 .proto / FileDescriptorSet / JSON 清单零漂移绑定生成工具（MSBuild BeforeTargets=CoreCompile 预编译扩展，核心生成器保持 100% 编解码无关、零 Google.Protobuf 运行时依赖）：支持标准 Proto Custom Option、// @pixiu(...) 注释指令与 pixiu.proto.json 外部清单三种标注方式，自动向 obj/ 产出程序集级 [assembly: PixiuMessage] 并无缝复用 PIXIU001~PIXIU008 编译期校验与零反射路由/分发代码生成。</Description>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <IncludeSymbols>false</IncludeSymbols>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <DevelopmentDependency>false</DevelopmentDependency>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <NoWarn>$(NoWarn);NU5100;NU5128</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="bin\$(Configuration)\net10.0\$(AssemblyName).dll" Pack="true" PackagePath="tools/net10.0" Visible="false" />
+    <None Include="bin\$(Configuration)\net10.0\$(AssemblyName).runtimeconfig.json" Pack="true" PackagePath="tools/net10.0" Visible="false" />
+    <None Include="bin\$(Configuration)\net11.0\$(AssemblyName).dll" Pack="true" PackagePath="tools/net11.0" Visible="false" />
+    <None Include="bin\$(Configuration)\net11.0\$(AssemblyName).runtimeconfig.json" Pack="true" PackagePath="tools/net11.0" Visible="false" />
+    <None Include="build\Pixiu.Protobuf.Bindings.props" Pack="true" PackagePath="build" />
+    <None Include="build\Pixiu.Protobuf.Bindings.targets" Pack="true" PackagePath="build" />
+    <None Include="build\Pixiu.Protobuf.Bindings.props" Pack="true" PackagePath="buildTransitive" />
+    <None Include="build\Pixiu.Protobuf.Bindings.targets" Pack="true" PackagePath="buildTransitive" />
+    <None Include="proto\pixiu\options.proto" Pack="true" PackagePath="proto/pixiu" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Pixiu.Tests" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,33 @@
+<Solution>
+  <Folder Name="/01.Core/">
+    <Project Path="src/01.Framework/Pixiu.Core/Pixiu.Core.csproj" />
+    <Project Path="src/01.Framework/Pixiu.Client/Pixiu.Client.csproj" />
+    <Project Path="src/01.Framework/Pixiu.Generators/Pixiu.Generators.csproj" />
+    <Project Path="src/01.Framework/Pixiu.Protobuf.Bindings/Pixiu.Protobuf.Bindings.csproj" />
+  </Folder>
+  <Folder Name="/02.Gateway/">
+    <Project Path="src/04.EdgeAndGateway/Pixiu.Gateway.Core/Pixiu.Gateway.Core.csproj" />
+    <Project Path="src/04.EdgeAndGateway/Pixiu.Gateway.Host/Pixiu.Gateway.Host.csproj" />
+    <Project Path="src/04.EdgeAndGateway/Pixiu.LoadTestBot/Pixiu.LoadTestBot.csproj" />
+  </Folder>
+  <Folder Name="/03.Battle/">
+    <Project Path="src/03.BattleServer/Pixiu.Battle.Core/Pixiu.Battle.Core.csproj" />
+    <Project Path="src/03.BattleServer/Pixiu.Battle.Host/Pixiu.Battle.Host.csproj" />
+  </Folder>
+  <Folder Name="/04.Outer/">
+    <Project Path="src/05.OuterCluster/Pixiu.Outer.Abstractions/Pixiu.Outer.Abstractions.csproj" />
+    <Project Path="src/05.OuterCluster/Pixiu.Outer.Grains/Pixiu.Outer.Grains.csproj" />
+    <Project Path="src/05.OuterCluster/Pixiu.Outer.Host/Pixiu.Outer.Host.csproj" />
+  </Folder>
+  <Folder Name="/05.Packaging/">
+    <Project Path="src/06.Packaging/Pixiu/Pixiu.csproj" />
+    <Project Path="src/06.Packaging/Pixiu.Templates/Pixiu.Templates.csproj" />
+  </Folder>
+  <Folder Name="/Samples/">
+    <Project Path="samples/Pixiu.Sample.GenericMmo/Pixiu.Sample.GenericMmo.csproj" />
+    <Project Path="samples/Pixiu.Showcase.Arena/Pixiu.Showcase.Arena.csproj" />
+  </Folder>
+  <Folder Name="/Tests/">
+    <Project Path="tests/Pixiu.Tests/Pixiu.Tests.csproj" />
+  </Folder>
+</Solution>

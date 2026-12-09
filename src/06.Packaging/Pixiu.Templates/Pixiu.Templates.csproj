@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Pixiu.Templates</PackageId>
+    <PackageType>Template</PackageType>
+    <Description>Pixiu dotnet new 工程脚手架模板包：包含 pixiu-demo（30 秒可视化竞技场 Showcase）、pixiu-gateway（NativeAOT 多协议网关）、pixiu-battle（NativeAOT ECS 战斗服）、pixiu-outer（Orleans 10 外围集群 Silo）四个开箱即用模板。</Description>
+    <IncludeContentInPack>true</IncludeContentInPack>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <IncludeSymbols>false</IncludeSymbols>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <ContentTargetFolders>content</ContentTargetFolders>
+    <NoDefaultExcludes>true</NoDefaultExcludes>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Content Include="templates\**\*" Exclude="templates\**\bin\**;templates\**\obj\**" />
+  </ItemGroup>
+</Project>

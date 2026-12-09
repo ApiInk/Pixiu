@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework />
+    <TargetFrameworks>$(PixiuTargetFrameworks)</TargetFrameworks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <PackageId>Pixiu.Battle</PackageId>
+    <RootNamespace>Pixiu.Battle.Core</RootNamespace>
+    <AssemblyName>Pixiu.Battle.Core</AssemblyName>
+    <Description>Pixiu NativeAOT 独立实时战斗服一站式包：整合 Sparse-Set ECS、双环迟滞 AOI、三级因果同步、通用战斗原语（Buff/DOT/仇恨/归属权）、A* 寻路反作弊、BattleNodeServer 与内嵌 Roslyn 源生成器。</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\01.Framework\Pixiu.Core\Pixiu.Core.csproj" PrivateAssets="none" />
+  </ItemGroup>
+</Project>

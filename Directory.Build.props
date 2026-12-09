@@ -1,0 +1,31 @@
+<Project>
+  <PropertyGroup>
+    <!-- 默认双目标框架：同时覆盖 .NET 10.0 (LTS 长期支持至 2028-11) 与 .NET 11.0 (STS) -->
+    <PixiuTargetFrameworks>net10.0;net11.0</PixiuTargetFrameworks>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Deterministic>true</Deterministic>
+    <TreatWarningsAsErrors Condition="!$(MSBuildProjectName.EndsWith('.Tests'))">true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <InvariantGlobalization>true</InvariantGlobalization>
+
+    <!-- 统一 NuGet 发包元数据（全系 1.3.0 里程碑正式版锁步版本） -->
+    <VersionPrefix>1.3.0</VersionPrefix>
+    <Authors>ApiInk</Authors>
+    <Company>Pixiu</Company>
+    <Product>Pixiu</Product>
+    <Copyright>Copyright (c) 2026 ApiInk / Pixiu Contributors</Copyright>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/ApiInk/Pixiu</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/ApiInk/Pixiu</RepositoryUrl>
+    <PackageTags>gamedev;mmo;net10;net11;nativeaot;ecs;aoi;kcp;orleans;distributed;pixiu</PackageTags>
+    <RepositoryType>git</RepositoryType>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591;CA1051;CA1711;CA1716;CA1000;CA1068;CA1848;CA1873;CA2012</NoWarn>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+</Project>

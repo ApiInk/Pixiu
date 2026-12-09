@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package pixiu;
+
+option csharp_namespace = "Pixiu.Protobuf";
+
+import "google/protobuf/descriptor.proto";
+
+// Pixiu dual-plane gateway routing target for .proto message annotations.
+enum ProtoRoutePlane {
+  PROTO_ROUTE_PLANE_UNSPECIFIED = 0;
+  GATEWAY_LOCAL = 1;
+  BATTLE_REALTIME = 2;
+  OUTER_BUSINESS = 3;
+}
+
+// Structured message binding metadata consumed at build time by Pixiu.Protobuf.Bindings.
+message PixiuMessageOptions {
+  uint32 id = 1;
+  ProtoRoutePlane plane = 2;
+  optional bool auth = 3;
+}
+
+extend google.protobuf.MessageOptions {
+  PixiuMessageOptions msg = 51800;
+  uint32 msg_id = 51801;
+  ProtoRoutePlane route_plane = 51802;
+  optional bool requires_auth = 51803;
+}

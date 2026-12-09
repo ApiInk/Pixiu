@@ -1,0 +1,13 @@
+<Project>
+  <!-- 所有可打包项目自动将 PackageId 对齐至标准命名空间 Pixiu.*（除非显式覆盖） -->
+  <PropertyGroup Condition="'$(IsPackable)' != 'false' and '$(PackageId)' == '' and '$(RootNamespace)' != ''">
+    <PackageId>$(RootNamespace)</PackageId>
+  </PropertyGroup>
+
+  <!-- 所有可打包项目自动随包附带 README / LICENSE / NOTICE（Apache-2.0 与第三方组件归属合规） -->
+  <ItemGroup Condition="'$(IsPackable)' != 'false'">
+    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)LICENSE" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)NOTICE" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+</Project>

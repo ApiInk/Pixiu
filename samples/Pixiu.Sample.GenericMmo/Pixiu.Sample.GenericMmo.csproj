@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework />
+    <TargetFrameworks>$(PixiuTargetFrameworks)</TargetFrameworks>
+    <IsPackable>false</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <RootNamespace>Pixiu.Sample.GenericMmo</RootNamespace>
+    <AssemblyName>Pixiu.Sample.GenericMmo</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\03.BattleServer\Pixiu.Battle.Core\Pixiu.Battle.Core.csproj" />
+  </ItemGroup>
+</Project>

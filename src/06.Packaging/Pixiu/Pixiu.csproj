@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework />
+    <TargetFrameworks>$(PixiuTargetFrameworks)</TargetFrameworks>
+    <PackageId>Pixiu</PackageId>
+    <Description>Pixiu (貔貅) — Pure-AOT 一站式游戏后端懒人总包（聚合 Pixiu.Core + Pixiu.Gateway + Pixiu.Battle + Pixiu.Client + Pixiu.Protobuf.Bindings 及内嵌 Roslyn 源生成器 Pixiu.Generators）：只需安装这 1 个包即可开箱构建多协议网关、ECS/AOI 实时战斗服、高并发客户端/压测、.proto 编译期零漂移绑定与 WAL/算法/调度底座，并保持 100% NativeAOT 零警告与极致裁剪体积；需扩展 Orleans 10 外围业务集群时在 Silo 工程追加引用 Pixiu.Outer.Orleans 即可。</Description>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <IncludeSymbols>false</IncludeSymbols>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\01.Framework\Pixiu.Core\Pixiu.Core.csproj" PrivateAssets="none" />
+    <ProjectReference Include="..\..\04.EdgeAndGateway\Pixiu.Gateway.Core\Pixiu.Gateway.Core.csproj" PrivateAssets="none" />
+    <ProjectReference Include="..\..\03.BattleServer\Pixiu.Battle.Core\Pixiu.Battle.Core.csproj" PrivateAssets="none" />
+    <ProjectReference Include="..\..\01.Framework\Pixiu.Client\Pixiu.Client.csproj" PrivateAssets="none" />
+    <ProjectReference Include="..\..\01.Framework\Pixiu.Protobuf.Bindings\Pixiu.Protobuf.Bindings.csproj" PrivateAssets="none" />
+  </ItemGroup>
+</Project>

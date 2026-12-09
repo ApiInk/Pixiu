@@ -1,0 +1,52 @@
+# Build & Packaging Outputs (never commit binaries or local packages)
+[Bb]in/
+[Oo]bj/
+[Aa]rtifacts/
+[Pp]ublish/
+[Oo]ut/
+[Tt]est[Rr]esults/
+*.trx
+*.coverage
+*.nupkg
+*.snupkg
+
+# IDE & Editor User Caches
+.vs/
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+
+# Runtime Persistence, Logs & Audit Data
+*.wal
+*.wal.tmp
+*.log
+*.jsonl
+logs/
+wal/
+
+# Secrets, Certificates & Local Overrides
+*.pfx
+*.p12
+*.pem
+*.key
+*.crt
+.env
+.env.*
+*.local.json
+pixiu.*.secret.json
+
+# Local-only assets (not published to GitHub)
+donation/
+
+# OS Metadata
+.DS_Store
+Thumbs.db
+Desktop.ini

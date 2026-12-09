@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework />
+    <TargetFrameworks>$(PixiuTargetFrameworks)</TargetFrameworks>
+    <PackageId>Pixiu.Outer.Abstractions</PackageId>
+    <RootNamespace>Pixiu.Outer.Abstractions</RootNamespace>
+    <AssemblyName>Pixiu.Outer.Abstractions</AssemblyName>
+    <Description>Pixiu Orleans 10 外围业务集群抽象契约库，定义集群目录、会话锚点、WAL 结算、全局单点定时调度 Grain 接口与可插拔业务扩展点（可供独立 HttpApi / GM 后台引用而无需拉入 Orleans.Server）。</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Orleans.Sdk" />
+    <ProjectReference Include="..\..\01.Framework\Pixiu.Core\Pixiu.Core.csproj" />
+  </ItemGroup>
+</Project>

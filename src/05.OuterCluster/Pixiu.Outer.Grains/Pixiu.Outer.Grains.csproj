@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework />
+    <TargetFrameworks>$(PixiuTargetFrameworks)</TargetFrameworks>
+    <PackageId>Pixiu.Outer.Orleans</PackageId>
+    <RootNamespace>Pixiu.Outer.Grains</RootNamespace>
+    <AssemblyName>Pixiu.Outer.Grains</AssemblyName>
+    <Description>Pixiu Orleans 10 外围业务集群 Silo 一站式包：内置高吞吐并发 InternalRpc 入口 OuterIngressServer、集群目录/会话锚点/WAL 精确一次结算/全局单点定时调度 Grain 与内嵌 Roslyn 源生成器。</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Orleans.Server" />
+    <ProjectReference Include="..\Pixiu.Outer.Abstractions\Pixiu.Outer.Abstractions.csproj" />
+    <ProjectReference Include="..\..\01.Framework\Pixiu.Core\Pixiu.Core.csproj" PrivateAssets="none" />
+  </ItemGroup>
+</Project>

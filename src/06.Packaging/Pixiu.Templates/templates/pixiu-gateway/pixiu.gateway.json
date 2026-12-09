@@ -1,0 +1,28 @@
+{
+  "NodeId": "gw-1",
+  "ZoneId": 1,
+  "Environment": "dev",
+  "BindIp": "0.0.0.0",
+  "TcpPort": 20001,
+  "UdpPort": 20002,
+  "KcpPort": 20003,
+  "WebSocketPort": 20004,
+  "WebSocketPath": "/ws",
+  "MonitoringHttpIp": "0.0.0.0",
+  "MonitoringHttpPort": 15000,
+  "EnableAntiReplay": true,
+  "ReconnectGraceSeconds": 15.0,
+  "CompressionAlgorithm": "none",
+  "CompressionThresholdBytes": 256,
+  "MaxOnlineRoles": 0,
+  "MaxAdmissionsPerSecond": 0,
+  "InitialMaintenance": false,
+  "MaintenanceReason": "Server under maintenance",
+  "MaintenanceWhitelistIps": [ "127.0.0.1" ],
+  "BattleNodes": [
+    { "Name": "battle-1", "Host": "127.0.0.1", "Port": 21001, "Enabled": false }
+  ],
+  "OuterNodes": [
+    { "Name": "outer-1", "Host": "127.0.0.1", "Port": 22001, "Enabled": false }
+  ]
+}

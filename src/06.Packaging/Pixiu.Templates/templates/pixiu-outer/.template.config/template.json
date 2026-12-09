@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "Pixiu Contributors",
+  "classifications": [ "GameServer", "Orleans", "OuterCluster", "Pixiu" ],
+  "identity": "Pixiu.Templates.Outer",
+  "name": "Pixiu Orleans 10 外围业务集群 Silo",
+  "shortName": "pixiu-outer",
+  "tags": {
+    "language": "C#",
+    "type": "project"
+  },
+  "sourceName": "PixiuOuterApp",
+  "preferNameDirectory": true
+}

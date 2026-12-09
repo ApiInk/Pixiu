@@ -1,0 +1,19 @@
+name: Feature Request / 功能建议
+description: Suggest a game-agnostic foundation capability or optimization / 建议新增通用游戏后端基座能力或性能优化
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem or Scenario / 解决的痛点场景
+      placeholder: "What multiplayer game server bottleneck or workflow does this solve?"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API & NativeAOT Impact / 建议 API 形态及 NativeAOT 兼容性考虑
+      placeholder: "Describe the proposed design (keeping hot paths zero-GC and NativeAOT clean)..."
+    validations:
+      required: true

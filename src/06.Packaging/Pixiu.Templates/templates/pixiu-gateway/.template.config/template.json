@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "Pixiu Contributors",
+  "classifications": [ "GameServer", "Gateway", "NativeAOT", "Pixiu" ],
+  "identity": "Pixiu.Templates.Gateway",
+  "name": "Pixiu NativeAOT 多协议游戏网关",
+  "shortName": "pixiu-gateway",
+  "tags": {
+    "language": "C#",
+    "type": "project"
+  },
+  "sourceName": "PixiuGatewayApp",
+  "preferNameDirectory": true
+}

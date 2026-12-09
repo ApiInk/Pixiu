@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <IsRoslynComponent>true</IsRoslynComponent>
+    <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <IncludeSymbols>false</IncludeSymbols>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <DevelopmentDependency>false</DevelopmentDependency>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <RootNamespace>Pixiu.Generators</RootNamespace>
+    <AssemblyName>Pixiu.Generators</AssemblyName>
+    <Description>Pixiu 轻量级 Roslyn 增量源生成器：扫描 [PixiuMessage] 与 [PixiuHandler]，在编译期自动生成零反射 ProtoRouteTable、Type/ProtoId 双向映射、Protobuf/自定义编解码自动绑定、StaticMessageDispatcher 静态分发以及协议号冲突诊断（PIXIU001~PIXIU004）。</Description>
+    <NoWarn>$(NoWarn);NU5128;RS2008;RS1035;CA1822</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="$(OutputPath)\$(AssemblyName).dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "Pixiu Contributors",
+  "classifications": [ "GameServer", "Battle", "ECS", "NativeAOT", "Pixiu" ],
+  "identity": "Pixiu.Templates.Battle",
+  "name": "Pixiu NativeAOT 通用 ECS 战斗服",
+  "shortName": "pixiu-battle",
+  "tags": {
+    "language": "C#",
+    "type": "project"
+  },
+  "sourceName": "PixiuBattleApp",
+  "preferNameDirectory": true
+}

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <OutputType>Exe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <RootNamespace>Pixiu.LoadTestBot</RootNamespace>
+    <AssemblyName>Pixiu.LoadTestBot</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Pixiu.Gateway.Core\Pixiu.Gateway.Core.csproj" />
+    <ProjectReference Include="..\..\01.Framework\Pixiu.Client\Pixiu.Client.csproj" />
+    <ProjectReference Include="..\..\03.BattleServer\Pixiu.Battle.Core\Pixiu.Battle.Core.csproj" />
+    <ProjectReference Include="..\..\05.OuterCluster\Pixiu.Outer.Grains\Pixiu.Outer.Grains.csproj" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Console" />
+  </ItemGroup>
+</Project>

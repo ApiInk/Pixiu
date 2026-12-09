@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <RootNamespace>Pixiu.Showcase.Arena</RootNamespace>
+    <AssemblyName>Pixiu.Showcase.Arena</AssemblyName>
+    <!-- 演示例程不强制生成 XML 文档 -->
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\04.EdgeAndGateway\Pixiu.Gateway.Core\Pixiu.Gateway.Core.csproj" />
+    <ProjectReference Include="..\..\src\03.BattleServer\Pixiu.Battle.Core\Pixiu.Battle.Core.csproj" />
+    <ProjectReference Include="..\..\src\01.Framework\Pixiu.Generators\Pixiu.Generators.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="wwwroot\index.html" LogicalName="Pixiu.Showcase.Arena.wwwroot.index.html" />
+    <None Update="wwwroot\index.html">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+</Project>

@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "Pixiu Contributors",
+  "classifications": [ "GameServer", "Showcase", "Demo", "WebSocket", "NativeAOT", "Pixiu" ],
+  "identity": "Pixiu.Templates.Demo",
+  "name": "Pixiu 30 秒实时可视化竞技场 Showcase（内置 /demo）",
+  "shortName": "pixiu-demo",
+  "tags": {
+    "language": "C#",
+    "type": "project"
+  },
+  "sourceName": "PixiuDemoApp",
+  "preferNameDirectory": true
+}

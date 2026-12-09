@@ -1,0 +1,90 @@
+name: Publish to NuGet.org
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]*'
+  release:
+    types: [ published ]
+  workflow_dispatch:
+
+jobs:
+  publish:
+    name: Dual-TFM Test, NativeAOT Gate, Pack & Trusted Publish to NuGet.org
+    runs-on: ubuntu-latest
+
+    # Required for NuGet.org OIDC Trusted Publishing (keyless authentication)
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux NativeAOT prerequisites
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+
+      - name: Setup .NET 10 (LTS) & .NET 11 (STS) SDKs
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+          dotnet-quality: 'preview'
+
+      - name: Verify Git Tag matches Directory.Build.props VersionPrefix
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          [xml]$props = Get-Content Directory.Build.props
+          $projVer = $props.Project.PropertyGroup.VersionPrefix | Select-Object -First 1
+          if ($tagVer -ne $projVer) {
+            Write-Error "Lock-step violation: git tag 'v$tagVer' does not match Directory.Build.props VersionPrefix '$projVer'!"
+            exit 1
+          }
+          Write-Host "Lock-step verified: git tag v$tagVer == VersionPrefix $projVer"
+
+      - name: Restore dependencies
+        run: dotnet restore Pixiu.slnx
+
+      - name: Build solution with zero-warning gate
+        run: dotnet build Pixiu.slnx -c Release --no-restore
+
+      - name: Run unit & integration tests on both net10.0 and net11.0
+        run: |
+          dotnet test tests/Pixiu.Tests/Pixiu.Tests.csproj -c Release --no-build -f net10.0 --logger "trx;LogFileName=release-net10.0.trx" --results-directory ./artifacts/test-results
+          dotnet test tests/Pixiu.Tests/Pixiu.Tests.csproj -c Release --no-build -f net11.0 --logger "trx;LogFileName=release-net11.0.trx" --results-directory ./artifacts/test-results
+
+      - name: Verify linux-x64 True NativeAOT publish gate before NuGet release
+        shell: pwsh
+        run: |
+          dotnet publish src/04.EdgeAndGateway/Pixiu.Gateway.Host/Pixiu.Gateway.Host.csproj -c Release -r linux-x64 -o ./artifacts/aot_gate/gw
+          if ($LASTEXITCODE -ne 0 -or (Test-Path "./artifacts/aot_gate/gw/Pixiu.Gateway.Host.dll")) { exit 1 }
+          dotnet publish src/03.BattleServer/Pixiu.Battle.Host/Pixiu.Battle.Host.csproj -c Release -r linux-x64 -o ./artifacts/aot_gate/bt
+          if ($LASTEXITCODE -ne 0 -or (Test-Path "./artifacts/aot_gate/bt/Pixiu.Battle.Host.dll")) { exit 1 }
+
+      - name: Pack all NuGet & symbol packages
+        run: dotnet pack Pixiu.slnx -c Release --no-build -o ./artifacts/nupkgs
+
+      - name: Login to NuGet.org via OIDC Trusted Publishing
+        uses: NuGet/login@v1
+        id: login
+        with:
+          user: ApiInk
+
+      - name: Push packages & snupkg symbols to NuGet.org
+        run: |
+          dotnet nuget push "./artifacts/nupkgs/Pixiu.Core.*.nupkg" \
+            --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+          dotnet nuget push "./artifacts/nupkgs/Pixiu.Protobuf.Bindings.*.nupkg" \
+            --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+          dotnet nuget push "./artifacts/nupkgs/*.nupkg" \
+            --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate

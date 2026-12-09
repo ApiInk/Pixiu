@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework />
+    <TargetFrameworks>$(PixiuTargetFrameworks)</TargetFrameworks>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>Pixiu.Tests</RootNamespace>
+    <NoWarn>$(NoWarn);NU1608;CA1707;CA1822;CA1861;CA2000;CA2007;CA1859;CA1812;CA1034;CA1063;CA1816;CA2213;CA5359</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\04.EdgeAndGateway\Pixiu.Gateway.Core\Pixiu.Gateway.Core.csproj" />
+    <ProjectReference Include="..\..\src\03.BattleServer\Pixiu.Battle.Core\Pixiu.Battle.Core.csproj" />
+    <ProjectReference Include="..\..\src\05.OuterCluster\Pixiu.Outer.Grains\Pixiu.Outer.Grains.csproj" />
+    <ProjectReference Include="..\..\src\05.OuterCluster\Pixiu.Outer.Host\Pixiu.Outer.Host.csproj" />
+    <ProjectReference Include="..\..\src\01.Framework\Pixiu.Client\Pixiu.Client.csproj" />
+    <ProjectReference Include="..\..\src\01.Framework\Pixiu.Protobuf.Bindings\Pixiu.Protobuf.Bindings.csproj" />
+    <ProjectReference Include="..\..\samples\Pixiu.Sample.GenericMmo\Pixiu.Sample.GenericMmo.csproj" />
+    <ProjectReference Include="..\..\src\01.Framework\Pixiu.Generators\Pixiu.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="true" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+    <PackageReference Include="Microsoft.Data.Sqlite" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
+  </ItemGroup>
+</Project>

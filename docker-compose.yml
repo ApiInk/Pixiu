@@ -1,0 +1,18 @@
+# One-command 30-second Visual Arena Showcase / 一行命令启动 Pixiu 实时可视化竞技场 Showcase:
+#   docker compose up --build
+# Open in browser / 浏览器打开: http://localhost:15000/demo
+services:
+  pixiu-showcase:
+    build:
+      context: .
+      dockerfile: docker/showcase/Dockerfile
+    container_name: pixiu-showcase-arena
+    ports:
+      - "15000:15000" # Embedded /demo UI + /api/metrics/snapshot + /metrics
+      - "20884:20884" # Pixiu.Gateway RFC 6455 WebSocket realtime battle channel
+    environment:
+      - PIXIU_BIND_IP=0.0.0.0
+      - PIXIU_HTTP_PORT=15000
+      - PIXIU_WS_PORT=20884
+      - PIXIU_INITIAL_BOTS=150
+    restart: unless-stopped

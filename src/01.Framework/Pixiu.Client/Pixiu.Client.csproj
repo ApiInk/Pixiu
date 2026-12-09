@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework />
+    <TargetFrameworks>$(PixiuTargetFrameworks)</TargetFrameworks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <PackageId>Pixiu.Client</PackageId>
+    <RootNamespace>Pixiu.Client</RootNamespace>
+    <AssemblyName>Pixiu.Client</AssemblyName>
+    <Description>Pixiu 轻量级通用 C# 游戏客户端与压测机器人 SDK（支持 TCP / WebSocket(WSS)、可插拔帧编解码、AEAD、Bit-31 压缩、开服排队回调、维护通知与断线 15s 自动无缝重连）。</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Pixiu.Core\Pixiu.Core.csproj" PrivateAssets="none" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,163 @@
+name: CI (Dual-TFM Tests, Pack & Verified NativeAOT)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build, Dual-TFM Test, Pack & True NativeAOT (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            ext: ""
+          - os: windows-latest
+            rid: win-x64
+            ext: ".exe"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux NativeAOT prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+
+      - name: Setup .NET 10 (LTS) & .NET 11 (STS) SDKs
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+          dotnet-quality: 'preview'
+
+      - name: Restore dependencies
+        run: dotnet restore Pixiu.slnx
+
+      - name: Build solution with zero-warning gate (TreatWarningsAsErrors)
+        run: dotnet build Pixiu.slnx -c Release --no-restore
+
+      - name: Run dual-TFM (net10.0 & net11.0) unit & Orleans chaos tests with TRX output
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts/test-results | Out-Null
+          dotnet test tests/Pixiu.Tests/Pixiu.Tests.csproj -c Release --no-build -f net10.0 --logger "trx;LogFileName=pixiu-tests-net10.0.trx" --results-directory ./artifacts/test-results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test tests/Pixiu.Tests/Pixiu.Tests.csproj -c Release --no-build -f net11.0 --logger "trx;LogFileName=pixiu-tests-net11.0.trx" --results-directory ./artifacts/test-results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "### Dual-TFM Test Results (${{ matrix.os }})" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "| TFM | Total | Passed | Failed |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "| --- | ---: | ---: | ---: |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          foreach ($tfm in @("net10.0", "net11.0")) {
+            [xml]$trx = Get-Content "artifacts/test-results/pixiu-tests-$tfm.trx"
+            $c = $trx.TestRun.ResultSummary.Counters
+            "| `$tfm` | $($c.total) | $($c.passed) | $($c.failed) |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+      - name: Upload TRX test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.rid }}
+          path: artifacts/test-results/*.trx
+
+      - name: Pack all 9 NuGet packages
+        run: dotnet pack Pixiu.slnx -c Release --no-build -o ./artifacts/nupkgs
+
+      - name: Publish Gateway.Host & Battle.Host with explicit RID & True-NativeAOT binary verification
+        shell: pwsh
+        run: |
+          $rid = "${{ matrix.rid }}"
+          $ext = "${{ matrix.ext }}"
+          New-Item -ItemType Directory -Force artifacts/aot_ci | Out-Null
+          $gwLog = "artifacts/aot_ci/gw-$rid.log"
+          $btLog = "artifacts/aot_ci/bt-$rid.log"
+
+          dotnet publish src/04.EdgeAndGateway/Pixiu.Gateway.Host/Pixiu.Gateway.Host.csproj -c Release -r $rid -o artifacts/aot_ci/gw *> $gwLog
+          if ($LASTEXITCODE -ne 0) { Get-Content $gwLog -Tail 80; exit $LASTEXITCODE }
+
+          dotnet publish src/03.BattleServer/Pixiu.Battle.Host/Pixiu.Battle.Host.csproj -c Release -r $rid -o artifacts/aot_ci/bt *> $btLog
+          if ($LASTEXITCODE -ne 0) { Get-Content $btLog -Tail 80; exit $LASTEXITCODE }
+
+          $warnings = Select-String -Path $gwLog, $btLog -Pattern 'IL2\d+|IL3\d+'
+          if (@($warnings).Count -gt 0) {
+            Write-Error "NativeAOT/Trim warnings detected:"
+            $warnings | ForEach-Object { Write-Output $_.Line }
+            exit 1
+          }
+
+          "" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "### Verified NativeAOT Artifacts ($rid)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "| Host | Binary | Format | Size (MB) | SHA-256 |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "| --- | --- | --- | ---: | --- |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          $targets = @(
+            @{ Name = "Pixiu.Gateway.Host"; Dir = "artifacts/aot_ci/gw" },
+            @{ Name = "Pixiu.Battle.Host";  Dir = "artifacts/aot_ci/bt" }
+          )
+
+          foreach ($t in $targets) {
+            $managedDll = Join-Path $t.Dir "$($t.Name).dll"
+            if (Test-Path $managedDll) {
+              Write-Error "FAKE AOT DETECTED: Managed assembly '$managedDll' exists in publish directory!"
+              exit 1
+            }
+
+            $binPath = Join-Path $t.Dir "$($t.Name)$ext"
+            if (-not (Test-Path $binPath)) {
+              Write-Error "NativeAOT binary '$binPath' was not produced!"
+              exit 1
+            }
+
+            $item = Get-Item $binPath
+            $sizeMb = [Math]::Round($item.Length / 1MB, 2)
+            if ($sizeMb -lt 1.5 -or $sizeMb -gt 40.0) {
+              Write-Error "NativeAOT binary '$binPath' size ($sizeMb MB) is outside expected standalone native bounds [1.5 MB, 40.0 MB]!"
+              exit 1
+            }
+
+            $fs = [System.IO.File]::OpenRead($item.FullName)
+            try {
+              $magic = New-Object byte[] 4
+              [void]$fs.Read($magic, 0, 4)
+            } finally {
+              $fs.Dispose()
+            }
+
+            if ($rid.StartsWith("linux")) {
+              if ($magic[0] -ne 0x7F -or $magic[1] -ne 0x45 -or $magic[2] -ne 0x4C -or $magic[3] -ne 0x46) {
+                Write-Error "Expected ELF64 magic (7F 45 4C 46) for '$binPath'!"
+                exit 1
+              }
+              $fmt = "ELF64 Native"
+            } else {
+              if ($magic[0] -ne 0x4D -or $magic[1] -ne 0x5A) {
+                Write-Error "Expected PE64 MZ magic (4D 5A) for '$binPath'!"
+                exit 1
+              }
+              $fmt = "PE64 Native"
+            }
+
+            $sha = (Get-FileHash $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "| `$($t.Name)` | `$($item.Name)` | $fmt | $sizeMb | `$($sha.Substring(0, 16))...` |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            Write-Host "Verified True NativeAOT: $($item.Name) ($fmt, $sizeMb MB, 0 managed DLLs, 0 IL2xxx/IL3xxx warnings)"
+          }
+
+      - name: Upload NativeAOT binaries & compiler logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: nativeaot-${{ matrix.rid }}
+          path: |
+            artifacts/aot_ci/*.log
+            artifacts/aot_ci/gw/Pixiu.Gateway.Host*
+            artifacts/aot_ci/bt/Pixiu.Battle.Host*

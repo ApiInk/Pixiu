@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework />
+    <TargetFrameworks>$(PixiuTargetFrameworks)</TargetFrameworks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PackageId>Pixiu.Core</PackageId>
+    <RootNamespace>Pixiu.Core</RootNamespace>
+    <AssemblyName>Pixiu.Core</AssemblyName>
+    <Description>Pixiu 核心基础设施与通用算法底座（100% NativeAOT 零反射）：多协议传输（TCP/UDP/KCP/WSS）、可插拔协议帧编解码/AEAD/压缩、内网多路复用 RPC、监控/AdminHttp/审计/熔断/TraceId、集群目录、WAL/WriteBehind 持久化、统一节点配置热更、8 大游戏算法与零 GC 状态机、时间轮与日历 Cron 调度。</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="System.IO.Hashing" />
+    <ProjectReference Include="..\Pixiu.Generators\Pixiu.Generators.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 统一仅在 Pixiu.Core 中内嵌 Roslyn 源生成器，所有下游包（Gateway/Battle/Outer/Client）自动传递且多包混用绝不重复加载 -->
+    <None Include="..\Pixiu.Generators\bin\$(Configuration)\netstandard2.0\Pixiu.Generators.dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Pixiu.Gateway.Core" />
+    <InternalsVisibleTo Include="Pixiu.Tests" />
+    <InternalsVisibleTo Include="Pixiu.LoadTestBot" />
+  </ItemGroup>
+</Project>
