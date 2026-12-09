@@ -262,7 +262,7 @@ public sealed class LoginAdmissionQueueTests
 
         // 7001 模拟网络闪断，随后通过新连接携带 ReconnectReq 重连（即使 p2 随后顶位使服满员，重连依然绿色直通）
         await p1.DisposeAsync();
-        await Task.Delay(50, cts.Token); // 确保服务端进入 Hold 池
+        Assert.True(SpinWait.SpinUntil(() => gw2.SessionHold is { ActiveHeldCount: >= 1 }, 2000));
 
         await using var p1Resume = new TcpTestClient(reconnOpts.Protocol);
         await p1Resume.ConnectAsync(ep2);
@@ -274,6 +274,7 @@ public sealed class LoginAdmissionQueueTests
         var reconnRes = await p1Resume.ReceiveAsync(cts.Token);
         Assert.Equal(GatewayProtoIds.ReconnectRes, reconnRes.ProtoId);
         Assert.Equal((byte)1, reconnRes.Payload[0]);
+        Assert.True(SpinWait.SpinUntil(() => gw2.Metrics.SessionResumes == 1, 2000));
         Assert.Equal(1, gw2.Metrics.SessionResumes);
     }
 
