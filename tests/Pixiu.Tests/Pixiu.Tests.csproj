@@ -25,4 +25,8 @@
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
   </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="TransportAndSecurity\NativeKcpRef\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

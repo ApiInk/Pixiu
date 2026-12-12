@@ -6,6 +6,7 @@ using System.Threading.Channels;
 using Pixiu.AOI;
 using Pixiu.Combat.Core;
 using Pixiu.Ecs;
+using Pixiu.Navigation;
 using Pixiu.Sync;
 
 namespace Pixiu.Battle.Core.Ecs;
@@ -28,6 +29,11 @@ namespace Pixiu.Battle.Core.Ecs;
 /// <param name="MaxTickMs">历史峰值单帧耗时（毫秒）。</param>
 /// <param name="SyncMetrics">三级同步引擎的细粒度统计指标快照。</param>
 /// <param name="SettlementEventsEmitted">已写入外发结算 Outbox 的战斗结算事件总数。</param>
+/// <param name="UnhandledTickExceptions">逻辑帧内被隔离吞掉的异常累计次数（含业务系统异常、下行派发同步异常与帧末兜底刷新异常，v1.3.2 新增）。</param>
+/// <param name="SystemFaults">系统管线中各 <see cref="ISceneSystem"/> 累计抛出并被隔离的异常次数（v1.3.2 新增）。</param>
+/// <param name="DisabledSystems">当前被连续失败熔断器禁用的系统数量（v1.3.2 新增）。</param>
+/// <param name="BroadcastDispatchFaults">下行广播派发在帧内同步抛出并被隔离的异常次数（v1.3.2 新增）。</param>
+/// <param name="InvalidCoordinateDrops">因非法坐标或反外挂拦截而被丢弃/回滚的移动报文累计次数（v1.3.2 新增）。</param>
 public readonly record struct EcsSceneMetricsSnapshot(
     long SceneId,
     long TickCount,
@@ -43,7 +49,12 @@ public readonly record struct EcsSceneMetricsSnapshot(
     double P99TickMs,
     double MaxTickMs,
     SyncEngineMetrics SyncMetrics,
-    long SettlementEventsEmitted);
+    long SettlementEventsEmitted,
+    long UnhandledTickExceptions = 0,
+    long SystemFaults = 0,
+    int DisabledSystems = 0,
+    long BroadcastDispatchFaults = 0,
+    long InvalidCoordinateDrops = 0);
 
 /// <summary>
 /// Share-Nothing 单线程 ECS 战斗场景 Actor，完整组装了底层仿真与下行同步基础设施。
@@ -83,9 +94,39 @@ public sealed class EcsSceneInstance : ISceneActor
     private long _totalInputsProcessed;
     private int _playerCount;
     private int _disposed;
+    private long _unhandledTickExceptions;
+    private long _invalidCoordinateDrops;
+    private long _unknownRolePacketDrops;
+    private long _faultCallbackErrors;
+
+    // 每个实体最近一次被接受的客户端移动时间（场景逻辑时钟毫秒），用于按真实经过时间执行反加速校验
+    private readonly Dictionary<Entity, long> _lastAcceptedMoveMs = new(512);
 
     /// <summary>获取当前场景实例的全局唯一 ID。</summary>
     public long SceneId => _sceneId;
+    /// <summary>获取逻辑帧管线捕获并隔离的业务系统未处理异常累计次数（单帧异常绝不杀死整个场景循环）。</summary>
+    public long UnhandledTickExceptions => Volatile.Read(ref _unhandledTickExceptions);
+    /// <summary>获取因客户端上报非法坐标（<c>NaN</c>/<c>Infinity</c> 或反外挂拦截）而被丢弃/回滚的移动报文累计次数。</summary>
+    public long InvalidCoordinateDrops => Volatile.Read(ref _invalidCoordinateDrops);
+    internal void IncrementInvalidCoordinateDrops() => Interlocked.Increment(ref _invalidCoordinateDrops);
+    /// <summary>获取因角色尚未进场（场景内无对应玩家实体）而被默认输入系统丢弃的上行报文累计次数。</summary>
+    public long UnknownRolePacketDrops => Volatile.Read(ref _unknownRolePacketDrops);
+    internal void IncrementUnknownRolePacketDrops() => Interlocked.Increment(ref _unknownRolePacketDrops);
+    /// <summary>获取 <see cref="TickExceptionOccurred"/>/<see cref="SystemTickFaulted"/> 订阅者自身抛出并被忽略的异常累计次数。</summary>
+    public long FaultCallbackErrors => Volatile.Read(ref _faultCallbackErrors);
+    /// <summary>当逻辑帧内某个 <see cref="ISceneSystem"/> 抛出未捕获异常时触发，便于上层记录结构化日志或指标告警。</summary>
+    public event Action<Exception>? TickExceptionOccurred;
+    /// <summary>
+    /// 当逻辑帧内发生被隔离的异常时触发（携带系统名、异常、连续失败次数与是否已被熔断禁用），覆盖管线系统异常、下行派发同步异常与帧末兜底刷新异常。
+    /// </summary>
+    /// <remarks>事件在场景单线程 Tick 内同步触发，订阅者应快速返回（例如仅做限流日志或指标累加）。</remarks>
+    public event Action<SceneSystemFault>? SystemTickFaulted;
+    /// <summary>客户端移动反加速校验采用的“距上次被接受移动”经过时间上限（毫秒，默认 1000），防止长时间静止后一次性瞬移。</summary>
+    public int MaxMoveValidationElapsedMs { get; set; } = 1000;
+    /// <summary>客户端移动反加速校验在真实经过时间基础上额外宽容的毫秒数（默认 20ms，吸收输入按帧边界量化带来的误差）。</summary>
+    public int MoveValidationToleranceMs { get; set; } = 20;
+    /// <summary>可选的服务端权威移动反外挂校验器（启用后将在默认移动处理中自动拦截越界、穿墙与加速挂）。</summary>
+    public MovementAntiCheatValidator? AntiCheatValidator { get; set; }
     /// <summary>获取当前场景内的实时在线玩家数量。</summary>
     public int PlayerCount => Volatile.Read(ref _playerCount);
     /// <summary>获取配置的实时逻辑帧步长（毫秒）。</summary>
@@ -175,7 +216,11 @@ public sealed class EcsSceneInstance : ISceneActor
             PayloadArena,
             outbound,
             _observerGateways,
-            ResolveEntity);
+            ResolveEntity)
+        {
+            // Arena 重置上移至 StepTick 的帧末 finally 固定步骤，确保排在 BroadcastSystem 之后的自定义系统不会踩到跨帧覆写
+            AutoResetArena = false,
+        };
         resyncProxy.Target = BroadcastSystem;
 
         _tickContext = new SceneTickContext
@@ -183,6 +228,52 @@ public sealed class EcsSceneInstance : ISceneActor
             SceneId = sceneId,
             World = World,
         };
+
+        // 逐系统隔离的管线故障与下行派发同步故障统一汇入场景级计数与告警事件
+        Pipeline.SystemFaulted += OnPipelineSystemFaulted;
+        BroadcastSystem.DispatchFaulted += OnBroadcastDispatchFaulted;
+    }
+
+    private void OnPipelineSystemFaulted(SceneSystemFault fault)
+    {
+        Interlocked.Increment(ref _unhandledTickExceptions);
+        RaiseTickFault(in fault);
+    }
+
+    private void OnBroadcastDispatchFaulted(Exception ex)
+    {
+        Interlocked.Increment(ref _unhandledTickExceptions);
+        var fault = new SceneSystemFault(BroadcastSystem.Name, -1, ex, _tickContext.TickNumber, 0, false);
+        RaiseTickFault(in fault);
+    }
+
+    private void RaiseTickFault(in SceneSystemFault fault)
+    {
+        var legacy = TickExceptionOccurred;
+        if (legacy is not null)
+        {
+            try
+            {
+                legacy(fault.Exception);
+            }
+            catch (Exception callbackEx) when (callbackEx is not OutOfMemoryException)
+            {
+                Interlocked.Increment(ref _faultCallbackErrors);
+            }
+        }
+
+        var typed = SystemTickFaulted;
+        if (typed is not null)
+        {
+            try
+            {
+                typed(fault);
+            }
+            catch (Exception callbackEx) when (callbackEx is not OutOfMemoryException)
+            {
+                Interlocked.Increment(ref _faultCallbackErrors);
+            }
+        }
     }
 
     /// <summary>
@@ -243,10 +334,11 @@ public sealed class EcsSceneInstance : ISceneActor
     /// <param name="moveSpeed">基础移动速度（世界单位/秒）。</param>
     /// <param name="templateId">配置表模板 ID（如怪物/NPC 模板编号）。</param>
     /// <param name="faction">阵营编号，用于敌我判定。</param>
-    /// <param name="isObserver">是否为玩家观察者实体；为 <c>true</c> 时挂载 <see cref="PlayerBindingComponent"/> 并建立网关路由。</param>
+    /// <param name="isObserver">是否为观察者实体；对 <see cref="EntityKind.Player"/> 主键为 <c>true</c> 时挂载 <see cref="PlayerBindingComponent"/>、建立网关路由并计入在线人数，非玩家观察者（NPC/宠物等）仅参与 AOI 视野计算。</param>
     /// <param name="gatewayNodeId">观察者所属网关节点 ID。</param>
     /// <param name="withThreatTable">是否为该实体初始化仇恨表（怪物/Boss 通常为 <c>true</c>）。</param>
     /// <returns>新创建的 ECS 代际实体句柄。</returns>
+    /// <remarks>异常安全：任一装配步骤抛出异常时，会回滚键值索引、外部 ID 映射、网关路由、在线人数、AOI 注册与已创建的组件后再重新抛出。</remarks>
     public Entity SpawnEntity(
         AoiEntityKey key,
         float x,
@@ -261,65 +353,168 @@ public sealed class EcsSceneInstance : ISceneActor
         string? gatewayNodeId = null,
         bool withThreatTable = false)
     {
-        var entity = World.CreateEntity(key.Kind == EntityKind.Player ? key.Id : 0);
-        _keyToEntity[key] = entity;
+        var externalId = key.Kind == EntityKind.Player ? key.Id : 0;
+        var isPlayerObserver = isObserver && key.Kind == EntityKind.Player;
+        var gw = gatewayNodeId ?? string.Empty;
 
-        World.Set(entity, new EntityIdentityComponent
+        // 记录生成前的索引状态，以便任一步骤抛出异常时精确回滚部分注册（键值索引、外部 ID、网关路由、在线人数与 AOI）
+        var hadPrevKey = _keyToEntity.TryGetValue(key, out var prevKeyEntity);
+        var prevExternal = Entity.Null;
+        var hadPrevExternal = externalId != 0 && World.TryGetByExternalId(externalId, out prevExternal);
+        string? prevGateway = null;
+        var hadPrevGateway = isPlayerObserver && _observerGateways.TryGetValue(key.Id, out prevGateway);
+        var aoiExisted = Aoi.TryGetPosition(key, out _, out _);
+
+        // 成功路径同样禁止覆盖既有实体；否则旧 ECS 槽位/AOI/绑定组件会残留为幽灵实体。
+        if (hadPrevKey || hadPrevExternal || aoiExisted)
         {
-            Key = key,
-            TemplateId = templateId,
-            Faction = faction,
-        });
-
-        World.Set(entity, new Transform2DComponent
-        {
-            X = x,
-            Y = y,
-            Heading = heading,
-            MoveSpeed = moveSpeed,
-        });
-
-        World.Set(entity, new VitalComponent
-        {
-            Hp = maxHp,
-            MaxHp = maxHp,
-            Mp = maxMp,
-            MaxMp = maxMp,
-        });
-
-        World.Set(entity, new StateTagComponent());
-
-        var profile = new CombatProfileComponent
-        {
-            Threat = withThreatTable ? new ThreatTable() : null,
-        };
-        profile.Attrs.SetBase(GenericAttrIds.MaxHp, maxHp);
-        profile.Attrs.SetBase(GenericAttrIds.MaxMp, maxMp);
-        profile.Attrs.SetBase(GenericAttrIds.MoveSpeed, (int)moveSpeed);
-        World.Set(entity, profile);
-
-        if (isObserver)
-        {
-            World.Set(entity, new PlayerBindingComponent
-            {
-                RoleId = key.Id,
-                GatewayNodeId = gatewayNodeId ?? string.Empty,
-            });
-            _observerGateways[key.Id] = gatewayNodeId ?? string.Empty;
-            Interlocked.Increment(ref _playerCount);
+            throw new InvalidOperationException($"Entity {key} already exists in scene {SceneId}; despawn it before respawning.");
         }
 
-        World.Set(entity, new AoiMemberComponent
+        var entity = World.CreateEntity(externalId);
+        var playerCounted = false;
+        var aoiTouched = false;
+        try
         {
-            IsObserver = isObserver,
-            IsRegistered = true,
-        });
+            _keyToEntity[key] = entity;
 
-        AoiDiffScratch.Clear();
-        Aoi.AddEntity(key, x, y, isObserver, AoiDiffScratch);
-        EnqueueAoiDiffToSync(AoiDiffScratch);
+            World.Set(entity, new EntityIdentityComponent
+            {
+                Key = key,
+                TemplateId = templateId,
+                Faction = faction,
+            });
 
-        return entity;
+            World.Set(entity, new Transform2DComponent
+            {
+                X = x,
+                Y = y,
+                Heading = heading,
+                MoveSpeed = moveSpeed,
+            });
+
+            World.Set(entity, new VitalComponent
+            {
+                Hp = maxHp,
+                MaxHp = maxHp,
+                Mp = maxMp,
+                MaxMp = maxMp,
+            });
+
+            World.Set(entity, new StateTagComponent());
+
+            var profile = new CombatProfileComponent
+            {
+                Threat = withThreatTable ? new ThreatTable() : null,
+            };
+            profile.Attrs.SetBase(GenericAttrIds.MaxHp, maxHp);
+            profile.Attrs.SetBase(GenericAttrIds.MaxMp, maxMp);
+            profile.Attrs.SetBase(GenericAttrIds.MoveSpeed, (int)moveSpeed);
+            World.Set(entity, profile);
+
+            // 仅玩家观察者才挂载网关绑定、建立 RoleId 路由并计入在线人数；
+            // NPC/宠物等非玩家观察者只参与 AOI 视野计算，杜绝与玩家 RoleId 撞号覆盖网关路由
+            if (isPlayerObserver)
+            {
+                World.Set(entity, new PlayerBindingComponent
+                {
+                    RoleId = key.Id,
+                    GatewayNodeId = gw,
+                });
+                _observerGateways[key.Id] = gw;
+                Interlocked.Increment(ref _playerCount);
+                playerCounted = true;
+            }
+
+            World.Set(entity, new AoiMemberComponent
+            {
+                IsObserver = isObserver,
+                IsRegistered = true,
+            });
+
+            _lastAcceptedMoveMs[entity] = _tickContext.NowMs;
+
+            AoiDiffScratch.Clear();
+            aoiTouched = true;
+            Aoi.AddEntity(key, x, y, isObserver, AoiDiffScratch);
+            EnqueueAoiDiffToSync(AoiDiffScratch);
+
+            return entity;
+        }
+        catch
+        {
+            RollbackSpawn(key, entity, externalId, isPlayerObserver, playerCounted, aoiTouched && !aoiExisted,
+                hadPrevKey, prevKeyEntity, hadPrevExternal, prevExternal, hadPrevGateway, prevGateway);
+            throw;
+        }
+    }
+
+    private void RollbackSpawn(
+        AoiEntityKey key,
+        Entity entity,
+        long externalId,
+        bool isPlayerObserver,
+        bool playerCounted,
+        bool removeFromAoi,
+        bool hadPrevKey,
+        Entity prevKeyEntity,
+        bool hadPrevExternal,
+        Entity prevExternal,
+        bool hadPrevGateway,
+        string? prevGateway)
+    {
+        if (removeFromAoi)
+        {
+            try
+            {
+                // 先摘除 AOI（此时实体映射仍有效），并尽力向已收到 Enter 的观察者补发 Leave，保持客户端视野一致
+                AoiDiffScratch.Clear();
+                Aoi.RemoveEntity(key, AoiDiffScratch);
+                EnqueueAoiDiffToSync(AoiDiffScratch);
+            }
+            catch (Exception rollbackEx) when (rollbackEx is not OutOfMemoryException)
+            {
+                Interlocked.Increment(ref _unhandledTickExceptions);
+            }
+            finally
+            {
+                AoiDiffScratch.Clear();
+            }
+        }
+
+        if (playerCounted)
+        {
+            Interlocked.Decrement(ref _playerCount);
+        }
+
+        if (isPlayerObserver)
+        {
+            if (hadPrevGateway)
+            {
+                _observerGateways[key.Id] = prevGateway ?? string.Empty;
+            }
+            else
+            {
+                _observerGateways.Remove(key.Id);
+                Sync.RemoveObserver(key.Id);
+            }
+        }
+
+        if (hadPrevKey)
+        {
+            _keyToEntity[key] = prevKeyEntity;
+        }
+        else if (_keyToEntity.TryGetValue(key, out var mapped) && mapped == entity)
+        {
+            _keyToEntity.Remove(key);
+        }
+
+        _lastAcceptedMoveMs.Remove(entity);
+        World.DestroyImmediate(entity, externalId);
+        if (hadPrevExternal && World.IsAlive(prevExternal))
+        {
+            World.BindExternalId(externalId, prevExternal);
+        }
     }
 
     /// <summary>
@@ -327,6 +522,10 @@ public sealed class EcsSceneInstance : ISceneActor
     /// </summary>
     /// <param name="key">待退场销毁的实体复合主键。</param>
     /// <returns>若实体原本存在并已成功标记移除则返回 <c>true</c>。</returns>
+    /// <remarks>
+    /// 异常安全（前向完成语义）：即使 AOI 摘除或离开视野通知入队抛出异常，网关路由、同步缓冲、外部 ID 映射、在线人数与延迟销毁
+    /// 也一定会在 <c>finally</c> 中完成清理，随后再向调用方重新抛出原始异常，绝不留下“半退场”的幽灵实体。
+    /// </remarks>
     public bool DespawnEntity(AoiEntityKey key)
     {
         if (!_keyToEntity.Remove(key, out var entity))
@@ -334,21 +533,170 @@ public sealed class EcsSceneInstance : ISceneActor
             return false;
         }
 
-        AoiDiffScratch.Clear();
-        Aoi.RemoveEntity(key, AoiDiffScratch);
-        EnqueueAoiDiffToSync(AoiDiffScratch);
-
-        if (key.Kind == EntityKind.Player)
+        var wasPlayerObserver = World.IsAlive(entity) && World.Has<PlayerBindingComponent>(entity);
+        try
         {
-            _observerGateways.Remove(key.Id);
-            Sync.RemoveObserver(key.Id);
-            World.UnbindExternalId(key.Id);
-            Interlocked.Decrement(ref _playerCount);
+            AoiDiffScratch.Clear();
+            Aoi.RemoveEntity(key, AoiDiffScratch);
+            EnqueueAoiDiffToSync(AoiDiffScratch);
+        }
+        finally
+        {
+            _lastAcceptedMoveMs.Remove(entity);
+            if (key.Kind == EntityKind.Player)
+            {
+                _observerGateways.Remove(key.Id);
+                Sync.RemoveObserver(key.Id);
+                if (World.TryGetByExternalId(key.Id, out var bound) && bound == entity)
+                {
+                    World.UnbindExternalId(key.Id);
+                }
+
+                // 仅当该实体生成时作为玩家观察者计入了在线人数才扣减，杜绝非观察者玩家实体退场导致计数变负
+                if (wasPlayerObserver)
+                {
+                    Interlocked.Decrement(ref _playerCount);
+                }
+            }
+
+            World.DeferDestroy(entity);
         }
 
-        World.DeferDestroy(entity);
         return true;
     }
+
+    /// <summary>
+    /// 在运行期更新指定实体的权威移动速度（同步写入 <see cref="Transform2DComponent.MoveSpeed"/> 与属性表基础移速），
+    /// 供加速/减速 Buff 生效或失效时调用，避免服务端反外挂校验以过期速度误判加速挂。
+    /// </summary>
+    /// <param name="key">目标实体复合主键。</param>
+    /// <param name="moveSpeed">新的移动速度（世界单位/秒，必须为有限非负数）。</param>
+    /// <returns>实体存在且速度合法并已更新时返回 <c>true</c>。</returns>
+    public bool SetEntityMoveSpeed(AoiEntityKey key, float moveSpeed)
+    {
+        if (!float.IsFinite(moveSpeed) || moveSpeed < 0f)
+        {
+            return false;
+        }
+
+        var entity = ResolveEntity(key);
+        if (entity.IsNull || !World.Has<Transform2DComponent>(entity))
+        {
+            return false;
+        }
+
+        World.Get<Transform2DComponent>(entity).MoveSpeed = moveSpeed;
+        if (World.TryGet<CombatProfileComponent>(entity, out var profile) && profile is not null)
+        {
+            profile.Attrs.SetBase(GenericAttrIds.MoveSpeed, (int)moveSpeed);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 校验并规范化进场/出生坐标：拒绝 <c>NaN</c>/<c>Infinity</c>；若配置了 <see cref="AntiCheatValidator"/>，则以其导航网格作为边界来源将坐标钳制到地图范围内。
+    /// </summary>
+    /// <param name="x">待校验的世界坐标 X（成功时可能被钳制改写）。</param>
+    /// <param name="y">待校验的世界坐标 Y（成功时可能被钳制改写）。</param>
+    /// <returns>坐标为有限数值（并已钳制到边界内）时返回 <c>true</c>；非有限坐标返回 <c>false</c>。</returns>
+    public bool TryNormalizeSpawnPosition(ref float x, ref float y)
+    {
+        if (!float.IsFinite(x) || !float.IsFinite(y))
+        {
+            return false;
+        }
+
+        if (AntiCheatValidator is { } validator)
+        {
+            (x, y) = validator.ClampToBounds(x, y);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 以“距上次被接受移动的真实经过时间”对客户端上报的目标坐标执行服务端权威反外挂校验，并按裁决结果改写坐标。
+    /// </summary>
+    /// <param name="entity">移动实体句柄。</param>
+    /// <param name="x">客户端请求的目标坐标 X；校验失败时被改写为服务端权威坐标。</param>
+    /// <param name="y">客户端请求的目标坐标 Y；校验失败时被改写为服务端权威坐标。</param>
+    /// <param name="nowMs">当前逻辑帧时钟（毫秒，通常为 <see cref="SceneTickContext.NowMs"/>）。</param>
+    /// <returns>校验状态；未配置 <see cref="AntiCheatValidator"/> 时坐标有限即视为 <see cref="MovementValidationStatus.Valid"/>。</returns>
+    /// <remarks>
+    /// 经过时间 = <c>max(0, nowMs - 上次被接受移动时间) + MoveValidationToleranceMs</c>（首次上报使用 <c>MaxMoveValidationElapsedMs</c> 作为基准）；
+    /// 被拒绝的移动不会推进“上次被接受时间”，因此低频上报的合法客户端在下一次上报时会获得相应更大的位移预算，不会被永久误判。
+    /// 校验失败时自动累加 <see cref="InvalidCoordinateDrops"/>。
+    /// </remarks>
+    public MovementValidationStatus ValidateClientMove(Entity entity, ref float x, ref float y, long nowMs)
+    {
+        if (!World.IsAlive(entity) || !World.Has<Transform2DComponent>(entity))
+        {
+            return MovementValidationStatus.InvalidCoordinate;
+        }
+
+        ref var tr = ref World.Get<Transform2DComponent>(entity);
+        if (!float.IsFinite(x) || !float.IsFinite(y))
+        {
+            IncrementInvalidCoordinateDrops();
+            x = tr.X;
+            y = tr.Y;
+            return MovementValidationStatus.InvalidCoordinate;
+        }
+
+        if (AntiCheatValidator is not { } validator)
+        {
+            _lastAcceptedMoveMs[entity] = nowMs;
+            return MovementValidationStatus.Valid;
+        }
+
+        // 使用真实经过时间计算位移预算：低频上报的合法客户端必须获得更大的预算。
+        // 配置上限仅作为首次上报的默认基准，不再截断真实间隔，否则 1.5s 间隔的玩家会被永久误判为加速。
+        var maxElapsed = Math.Max(1, MaxMoveValidationElapsedMs);
+        long elapsed = _lastAcceptedMoveMs.TryGetValue(entity, out var lastMs) ? nowMs - lastMs : maxElapsed;
+        elapsed = Math.Max(0L, elapsed) + Math.Max(0, MoveValidationToleranceMs);
+
+        var moveSpeed = float.IsFinite(tr.MoveSpeed) && tr.MoveSpeed > 0f ? tr.MoveSpeed : 380f;
+        var verdict = validator.ValidateStep(tr.X, tr.Y, x, y, (int)Math.Min(elapsed, int.MaxValue), moveSpeed);
+        x = verdict.AuthoritativeX;
+        y = verdict.AuthoritativeY;
+        if (verdict.Status == MovementValidationStatus.Valid)
+        {
+            _lastAcceptedMoveMs[entity] = nowMs;
+        }
+        else
+        {
+            IncrementInvalidCoordinateDrops();
+        }
+
+        return verdict.Status;
+    }
+
+    /// <summary>
+    /// 以 Tier-1 状态帧（<see cref="SimProtoIds.EntityPositionCorrectNotify"/>）单独向玩家移动者本人下发其当前服务端权威坐标，用于反外挂拒绝后的强制拉回。
+    /// </summary>
+    /// <param name="key">移动者玩家实体主键（非玩家实体直接忽略）。</param>
+    /// <param name="messageId">关联的客户端消息序号。</param>
+    /// <returns>成功入队纠正帧时返回 <c>true</c>。</returns>
+    public bool SendAuthoritativePositionCorrection(AoiEntityKey key, uint messageId = 0)
+    {
+        if (key.Kind != EntityKind.Player)
+        {
+            return false;
+        }
+
+        var entity = ResolveEntity(key);
+        if (entity.IsNull || !World.TryGet<Transform2DComponent>(entity, out var tr))
+        {
+            return false;
+        }
+
+        var payload = SimPayloadCodec.EncodeMoveOrStop(PayloadArena, key, in tr);
+        Sync.EnqueueState(key.Id, key, SimProtoIds.EntityPositionCorrectNotify, messageId, payload, isDestroy: false);
+        return true;
+    }
+
+    internal void ResetMoveValidationClock(Entity entity, long nowMs) => _lastAcceptedMoveMs[entity] = nowMs;
 
     /// <summary>
     /// 将 AOI 视野变更容器中的进入/离开事件批量编码至 <see cref="TickPayloadArena"/>，并入队为 Tier-1 状态同步帧。
@@ -363,6 +711,8 @@ public sealed class EcsSceneInstance : ISceneActor
         for (var i = 0; i < diff.Enters.Count; i++)
         {
             var ev = diff.Enters[i];
+            // 仅将玩家观察者的视野变更送入网关网络同步队列，杜绝非玩家观察者（NPC/宠物/怪物）数字 ID 与玩家 RoleId 撞号串包
+            if (ev.Observer.Kind != EntityKind.Player) continue;
             var targetEntity = ResolveEntity(ev.Target);
             if (targetEntity.IsNull) continue;
             if (!trPool.TryGet(targetEntity, out var tr)) continue;
@@ -377,6 +727,7 @@ public sealed class EcsSceneInstance : ISceneActor
         for (var i = 0; i < diff.Leaves.Count; i++)
         {
             var ev = diff.Leaves[i];
+            if (ev.Observer.Kind != EntityKind.Player) continue;
             var payload = SimPayloadCodec.EncodeEntityLeave(PayloadArena, ev.Target);
             Sync.EnqueueState(ev.ObserverId, ev.Target, SimProtoIds.EntityLeaveNotify, 0, payload, isDestroy: true);
         }
@@ -397,10 +748,48 @@ public sealed class EcsSceneInstance : ISceneActor
         _tickContext.DeltaMs = deltaMs;
         _tickContext.DeltaSeconds = deltaMs * 0.001f;
 
-        Pipeline.ExecuteTick(_tickContext);
+        try
+        {
+            // 管线内部已逐系统隔离异常（见 SceneSystemPipeline.ExecuteTick），单个系统失败不会跳过同帧其余系统
+            Pipeline.ExecuteTick(_tickContext);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // 兜底：理论上仅在管线自身异常（例如系统列表在 Tick 期间被并发修改）时进入
+            Interlocked.Increment(ref _unhandledTickExceptions);
+            var fault = new SceneSystemFault(nameof(SceneSystemPipeline), -1, ex, _tickContext.TickNumber, 0, false);
+            RaiseTickFault(in fault);
+        }
+        finally
+        {
+            // 若有自定义系统排在 BroadcastSystem 之后并入队了待发同步帧，先安全排空（无待发帧时为 O(1) 空操作）
+            try
+            {
+                BroadcastSystem.FlushPending(_tickContext);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Interlocked.Increment(ref _unhandledTickExceptions);
+                var fault = new SceneSystemFault(BroadcastSystem.Name, -1, ex, _tickContext.TickNumber, 0, false);
+                RaiseTickFault(in fault);
+            }
 
-        // 在单个逻辑帧末尾统一执行延迟销毁，确保各系统遍历组件池期间结构稳定
-        World.FlushDeferredDestroys();
+            // 兜底刷新仍未能排空同步引擎时，必须在重置 Arena 之前中止残留增量帧并降级为 Resync，杜绝跨帧引用已被覆写的 Arena 切片
+            if (Sync.HasPendingFrames)
+            {
+                Sync.AbortPendingAndScheduleResync();
+            }
+
+            // 在单个逻辑帧末尾无论是否发生异常均统一执行延迟销毁并重置 Arena，防止实体残留与跨帧内存覆写
+            try
+            {
+                World.FlushDeferredDestroys();
+            }
+            finally
+            {
+                PayloadArena.Reset();
+            }
+        }
 
         var elapsedMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
         RecordTickSample(elapsedMs);
@@ -488,7 +877,12 @@ public sealed class EcsSceneInstance : ISceneActor
             p99,
             _maxTickMs,
             Sync.GetMetrics(),
-            settlementCount);
+            settlementCount,
+            Volatile.Read(ref _unhandledTickExceptions),
+            Pipeline.TotalSystemFaults,
+            Pipeline.DisabledSystemCount,
+            BroadcastSystem.DispatchFaults,
+            Volatile.Read(ref _invalidCoordinateDrops));
     }
 
     SceneMetricsSnapshot ISceneActor.GetMetrics() => new(
@@ -634,7 +1028,7 @@ public sealed class EcsSceneActorFactory : ISceneActorFactory
                     switch (input.Kind)
                     {
                         case SceneInputKind.PlayerEnter:
-                            HandleEnter(in input);
+                            HandleEnter(in input, ctx.NowMs);
                             break;
 
                         case SceneInputKind.PlayerLeave:
@@ -642,7 +1036,7 @@ public sealed class EcsSceneActorFactory : ISceneActorFactory
                             break;
 
                         case SceneInputKind.PlayerPacket:
-                            HandlePacket(in input);
+                            HandlePacket(in input, ctx.NowMs);
                             break;
                     }
                 }
@@ -658,17 +1052,29 @@ public sealed class EcsSceneActorFactory : ISceneActorFactory
             scene.RecordInputsProcessed(processed);
         }
 
-        private void HandleEnter(in SceneInput input)
+        private void HandleEnter(in SceneInput input, long nowMs)
         {
             var key = new AoiEntityKey(EntityKind.Player, input.RoleId);
+            var x = input.X;
+            var y = input.Y;
+            var heading = float.IsFinite(input.Heading) ? input.Heading : 0f;
+
+            // 进场坐标必须为有限数值（NaN/Infinity 直接拒绝），配置了反外挂校验器时还会钳制到导航网格边界内
+            if (!scene.TryNormalizeSpawnPosition(ref x, ref y))
+            {
+                scene.IncrementInvalidCoordinateDrops();
+                return;
+            }
+
             var existing = scene.ResolveEntity(key);
             if (!existing.IsNull)
             {
                 scene.UpdateObserverGateway(input.RoleId, input.GatewayNodeId);
                 ref var tr = ref scene.World.Get<Transform2DComponent>(existing);
-                tr.X = input.X;
-                tr.Y = input.Y;
-                tr.Heading = input.Heading;
+                tr.X = x;
+                tr.Y = y;
+                tr.Heading = heading;
+                scene.ResetMoveValidationClock(existing, nowMs);
                 scene.AoiDiffScratch.Clear();
                 scene.Aoi.UpdatePosition(key, tr.X, tr.Y, scene.AoiDiffScratch);
                 scene.EnqueueAoiDiffToSync(scene.AoiDiffScratch);
@@ -677,9 +1083,9 @@ public sealed class EcsSceneActorFactory : ISceneActorFactory
 
             scene.SpawnEntity(
                 key,
-                input.X,
-                input.Y,
-                input.Heading,
+                x,
+                y,
+                heading,
                 maxHp: 1000,
                 maxMp: 200,
                 moveSpeed: 380f,
@@ -688,25 +1094,19 @@ public sealed class EcsSceneActorFactory : ISceneActorFactory
                 gatewayNodeId: input.GatewayNodeId);
         }
 
-        private void HandlePacket(in SceneInput input)
+        private void HandlePacket(in SceneInput input, long nowMs)
         {
             var key = new AoiEntityKey(EntityKind.Player, input.RoleId);
             var entity = scene.ResolveEntity(key);
             if (entity.IsNull)
             {
-                entity = scene.SpawnEntity(
-                    key,
-                    x: 0f,
-                    y: 0f,
-                    heading: 0f,
-                    maxHp: 1000,
-                    maxMp: 200,
-                    moveSpeed: 380f,
-                    faction: 1,
-                    isObserver: true,
-                    gatewayNodeId: input.GatewayNodeId);
+                // 安全策略（v1.3.2）：尚未通过 RpcEnterScene 进场的角色，其上行业务包一律丢弃并计数，不再隐式生成实体。
+                // 旧版本会在 (0,0) 隐式生成；若改为按客户端上报坐标生成，则被业务逻辑移出场景的玩家可借一条移动包在任意位置“瞬移复活”。
+                scene.IncrementUnknownRolePacketDrops();
+                return;
             }
-            else if (!string.IsNullOrEmpty(input.GatewayNodeId))
+
+            if (!string.IsNullOrEmpty(input.GatewayNodeId))
             {
                 scene.UpdateObserverGateway(input.RoleId, input.GatewayNodeId);
             }
@@ -719,6 +1119,17 @@ public sealed class EcsSceneActorFactory : ISceneActorFactory
                 var heading = BinaryPrimitives.ReadSingleBigEndian(span[8..12]);
                 var isStop = input.PayloadLength >= 13 && span[12] != 0;
 
+                // 严格过滤 NaN / Infinity 畸形坐标，防止污染 AOI 网格键（int.MinValue）
+                if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(heading))
+                {
+                    scene.IncrementInvalidCoordinateDrops();
+                    return;
+                }
+
+                // 按“距上次被接受移动”的真实经过时间执行反外挂校验（不再固定使用 TickIntervalMs）
+                var status = scene.ValidateClientMove(entity, ref x, ref y, nowMs);
+                var rejected = status != MovementValidationStatus.Valid;
+
                 ref var tr = ref scene.World.Get<Transform2DComponent>(entity);
                 tr.X = x;
                 tr.Y = y;
@@ -728,6 +1139,12 @@ public sealed class EcsSceneActorFactory : ISceneActorFactory
                 scene.AoiDiffScratch.Clear();
                 scene.Aoi.UpdatePosition(key, x, y, scene.AoiDiffScratch);
                 scene.EnqueueAoiDiffToSync(scene.AoiDiffScratch);
+
+                if (rejected)
+                {
+                    // 拒绝后以 Tier-1 状态帧单独向移动者本人下发权威坐标纠正，客户端据此拉回，避免持续偏离而被反复判定
+                    scene.SendAuthoritativePositionCorrection(key, input.MessageId);
+                }
 
                 scene.Aoi.CopyObserversOf(key, scene.ObserverScratch, includeSelfIfPlayer: true);
                 if (scene.ObserverScratch.Count > 0)

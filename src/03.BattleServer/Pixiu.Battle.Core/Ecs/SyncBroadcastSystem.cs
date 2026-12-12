@@ -85,6 +85,8 @@ public sealed class SyncBroadcastSystem : ISceneSystem, IResyncSnapshotProvider,
 
     private long _totalBroadcastFrames;
     private long _totalBroadcastRecipients;
+    private long _dispatchFaults;
+    private long _asyncPushFaults;
 
     /// <inheritdoc />
     public string Name => nameof(SyncBroadcastSystem);
@@ -92,6 +94,16 @@ public sealed class SyncBroadcastSystem : ISceneSystem, IResyncSnapshotProvider,
     public long TotalBroadcastFrames => Volatile.Read(ref _totalBroadcastFrames);
     /// <summary>获取自场景启动以来累计覆盖的广播接收人次数。</summary>
     public long TotalBroadcastRecipients => Volatile.Read(ref _totalBroadcastRecipients);
+    /// <summary>获取在逻辑帧线程内同步抛出并被隔离吞掉的下行派发异常累计次数（含自定义 <see cref="ISceneOutboundSink"/> 同步抛错与同步引擎刷出异常）。</summary>
+    public long DispatchFaults => Volatile.Read(ref _dispatchFaults);
+    /// <summary>获取异步完成但以故障结束的下行推送（如网关连接已断开）累计次数。</summary>
+    public long AsyncPushFaults => Volatile.Read(ref _asyncPushFaults);
+
+    /// <summary>
+    /// 当下行派发在逻辑帧线程内同步抛出异常（已被隔离、计数并吞掉）时触发，供上层记录日志或告警。
+    /// </summary>
+    /// <remarks>事件在场景单线程 Tick 内同步触发；订阅者自身抛出的异常会被忽略。</remarks>
+    public event Action<Exception>? DispatchFaulted;
 
     /// <summary>
     /// 初始化三级同步与多玩家聚合广播系统。
@@ -121,36 +133,77 @@ public sealed class SyncBroadcastSystem : ISceneSystem, IResyncSnapshotProvider,
         _entityResolver = entityResolver;
     }
 
+    /// <summary>是否在 <see cref="OnTick"/> 结束时自动重置 <see cref="TickPayloadArena"/>（由 <see cref="EcsSceneInstance"/> 托管时改为帧末统一重置）。</summary>
+    public bool AutoResetArena { get; set; } = true;
+
     /// <inheritdoc />
+    /// <remarks>
+    /// 异常安全契约：单个批次的 <see cref="ISceneOutboundSink.PushMultiPlayerAsync"/> 同步抛错只影响该批次本身（计入 <see cref="DispatchFaults"/>），
+    /// 无论是否发生异常，本帧全部批次对象都会在 <c>finally</c> 中被回收并清空聚合索引，绝不会在下一次调用时重发引用已被重置 Arena 内存的陈旧批次。
+    /// 若 <see cref="SceneSyncEngine.FlushAll"/> 中途抛错，尚未刷出的观察者会被降级为收敛重同步（见 <see cref="SceneSyncEngine.AbortPendingAndScheduleResync"/>）。
+    /// </remarks>
     public void OnTick(SceneTickContext ctx)
     {
         _world = ctx.World;
-        _coalesceMap.Clear();
-        _resyncingObservers.Clear();
-
-        // 1. 排空 SceneSyncEngine，将各观察者下行帧按优先级与共享内存段分类并聚合进三级桶
-        _sync.FlushAll(this);
-
-        // 2. 按严格因果分相依次下发：Tier-1 状态帧 -> Tier-2 合并快照 -> Tier-3 瞬态表现帧
         long framesSent = 0;
         long recipientsSent = 0;
-        DispatchTier(_tier1State, ref framesSent, ref recipientsSent);
-        DispatchTier(_tier2Snapshot, ref framesSent, ref recipientsSent);
-        DispatchTier(_tier3Transient, ref framesSent, ref recipientsSent);
-
-        if (framesSent > 0)
+        try
         {
-            Interlocked.Add(ref _totalBroadcastFrames, framesSent);
-            Interlocked.Add(ref _totalBroadcastRecipients, recipientsSent);
+            _coalesceMap.Clear();
+            _resyncingObservers.Clear();
+
+            // 1. 排空 SceneSyncEngine，将各观察者下行帧按优先级与共享内存段分类并聚合进三级桶
+            try
+            {
+                _sync.FlushAll(this);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // 刷出中途失败：已收集到桶中的帧仍照常下发，未刷出的观察者降级为 Resync，杀死跨帧悬垂 Arena 切片
+                _sync.AbortPendingAndScheduleResync();
+                ReportDispatchFault(ex);
+            }
+
+            // 2. 按严格因果分相依次下发：Tier-1 状态帧 -> Tier-2 合并快照 -> Tier-3 瞬态表现帧
+            DispatchTier(_tier1State, ref framesSent, ref recipientsSent);
+            DispatchTier(_tier2Snapshot, ref framesSent, ref recipientsSent);
+            DispatchTier(_tier3Transient, ref framesSent, ref recipientsSent);
+        }
+        finally
+        {
+            if (framesSent > 0)
+            {
+                Interlocked.Add(ref _totalBroadcastFrames, framesSent);
+                Interlocked.Add(ref _totalBroadcastRecipients, recipientsSent);
+            }
+
+            // 3. 无论是否发生异常，都回收全部批次对象并清空聚合索引（此时全部 PushMultiPlayerAsync 均已同步消费完切片）
+            _coalesceMap.Clear();
+            _resyncingObservers.Clear();
+            RecycleTier(_tier1State);
+            RecycleTier(_tier2Snapshot);
+            RecycleTier(_tier3Transient);
+            if (AutoResetArena)
+            {
+                _arena.Reset();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 帧末兜底刷新：仅当同步引擎仍有待刷出帧（例如排在本系统之后的自定义系统又入队了同步帧）时才执行一次完整的 <see cref="OnTick"/>，否则为 O(1) 空操作。
+    /// </summary>
+    /// <param name="ctx">当前帧执行上下文。</param>
+    /// <returns>若实际执行了刷新则返回 <c>true</c>。</returns>
+    public bool FlushPending(SceneTickContext ctx)
+    {
+        if (!_sync.HasPendingFrames && _tier1State.Count == 0 && _tier2Snapshot.Count == 0 && _tier3Transient.Count == 0)
+        {
+            return false;
         }
 
-        // 3. 回收全部批次对象并重置本帧 Arena（此时全部 PushMultiPlayerAsync 均已写入完成，重置绝对安全）
-        _coalesceMap.Clear();
-        _resyncingObservers.Clear();
-        RecycleTier(_tier1State);
-        RecycleTier(_tier2Snapshot);
-        RecycleTier(_tier3Transient);
-        _arena.Reset();
+        OnTick(ctx);
+        return true;
     }
 
     /// <inheritdoc />
@@ -245,13 +298,23 @@ public sealed class SyncBroadcastSystem : ISceneSystem, IResyncSnapshotProvider,
             if (entry.RoleIds.Count == 0) continue;
 
             var roleSpan = CollectionsMarshal.AsSpan(entry.RoleIds);
-            var vt = _outbound.PushMultiPlayerAsync(
-                entry.GatewayNodeId,
-                entry.Frame.ProtoId,
-                entry.Frame.MessageId,
-                _sceneId,
-                roleSpan,
-                entry.Frame.Payload.Span);
+            ValueTask vt;
+            try
+            {
+                vt = _outbound.PushMultiPlayerAsync(
+                    entry.GatewayNodeId,
+                    entry.Frame.ProtoId,
+                    entry.Frame.MessageId,
+                    _sceneId,
+                    roleSpan,
+                    entry.Frame.Payload.Span);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // 单批次同步抛错（自定义 Sink 或同步写入失败）仅隔离该批次，绝不阻断同帧其余网关/批次下发
+                ReportDispatchFault(ex);
+                continue;
+            }
 
             if (!vt.IsCompletedSuccessfully)
             {
@@ -263,13 +326,29 @@ public sealed class SyncBroadcastSystem : ISceneSystem, IResyncSnapshotProvider,
         }
     }
 
-    private static void ObservePendingPush(ValueTask vt)
+    private void ReportDispatchFault(Exception ex)
+    {
+        Interlocked.Increment(ref _dispatchFaults);
+        var handler = DispatchFaulted;
+        if (handler is null) return;
+        try
+        {
+            handler(ex);
+        }
+        catch (Exception callbackEx) when (callbackEx is not OutOfMemoryException)
+        {
+            // 告警订阅者自身的异常绝不反向中断下行派发与批次回收
+        }
+    }
+
+    private void ObservePendingPush(ValueTask vt)
     {
         if (vt.IsCompleted)
         {
-            if (vt.IsFaulted)
+            if (vt.IsFaulted || vt.IsCanceled)
             {
-                _ = vt.AsTask().Exception;
+                Interlocked.Increment(ref _asyncPushFaults);
+                _ = vt.AsTask().Exception; // 观察异常，防止 UnobservedTaskException
             }
             return;
         }
@@ -277,15 +356,16 @@ public sealed class SyncBroadcastSystem : ISceneSystem, IResyncSnapshotProvider,
         _ = AwaitPendingPushAsync(vt);
     }
 
-    private static async Task AwaitPendingPushAsync(ValueTask vt)
+    private async Task AwaitPendingPushAsync(ValueTask vt)
     {
         try
         {
             await vt.ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            // 非阻塞下发失败隔离单批次，绝不以 .GetAwaiter().GetResult() 阻塞单线程逻辑帧 Tick
+            // 非阻塞下发失败隔离单批次并计数，绝不以 .GetAwaiter().GetResult() 阻塞单线程逻辑帧 Tick
+            Interlocked.Increment(ref _asyncPushFaults);
         }
     }
 

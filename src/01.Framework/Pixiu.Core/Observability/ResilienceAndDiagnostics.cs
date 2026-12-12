@@ -15,7 +15,7 @@ public static class PixiuTelemetry
     public const string NetworkMeterName = "Pixiu.Network";
 
     /// <summary>遥测架构版本号。</summary>
-    public const string Version = "1.3.0";
+    public const string Version = "1.3.2";
 
     /// <summary>全局共享 <see cref="System.Diagnostics.ActivitySource"/>（无监听器挂载时 <c>HasListeners()</c> 为 <see langword="false"/>，热路径严格 0 字节分配）。</summary>
     public static readonly ActivitySource ActivitySource = new(ActivitySourceName, Version);

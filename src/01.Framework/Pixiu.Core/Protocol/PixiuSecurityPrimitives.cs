@@ -48,10 +48,14 @@ public static class PixiuSecurityPrimitives
     /// <summary>NIST P-256 未压缩椭圆曲线公钥原始坐标 <c>(Qx || Qy)</c> 字节长度（64 字节）。</summary>
     public const int P256PublicKeyBytes = 64;
 
+    /// <summary>会话透明 Rekey 密钥轮换随机盐值固定字节长度（16 字节 = 128 位）。</summary>
+    public const int RekeySaltBytes = 16;
+
     private const byte FlagHasBoundEcdhKey = 0x01;
     private const byte TrailerMagic0 = 0xEC;
     private const byte TrailerMagic1 = 0x40;
     private static ReadOnlySpan<byte> HkdfInfoTag => "Pixiu-ECDH-P256-AES256GCM-v1"u8;
+    private static ReadOnlySpan<byte> RekeyHkdfInfoPrefix => "Pixiu-Rekey-AES256GCM-v1"u8;
 
     /// <summary>
     /// 由登录鉴权服务调用：使用共享 256 位 <paramref name="hmacSecretKey"/> 对票据声明（及可选绑定的客户端临时 ECDH 公钥）执行二进制编码与 <c>HMAC-SHA256</c> 签名。
@@ -357,6 +361,240 @@ public static class PixiuSecurityPrimitives
         {
             CryptographicOperations.ZeroMemory(sharedSecret);
         }
+    }
+
+    /// <summary>
+    /// 基于当前 256 位会话密钥、新代际号 <paramref name="nextKeyEpoch"/> 与 128 位随机盐值 <paramref name="rekeySalt16"/>，
+    /// 通过 <c>HKDF-SHA256</c> 前向棘轮派生下一代 256 位 <c>AES-GCM</c> 会话密钥与非零 32 位盐值种子。
+    /// </summary>
+    public static void DeriveRekeySessionMaterial(
+        ReadOnlySpan<byte> currentSessionKey32,
+        uint currentCryptoSeed,
+        uint nextKeyEpoch,
+        ReadOnlySpan<byte> rekeySalt16,
+        long roleId,
+        out byte[] nextSessionKey32,
+        out uint nextCryptoSeed)
+    {
+        if (currentSessionKey32.Length != AesGcmPacketCipher.KeyBytes)
+        {
+            throw new ArgumentException($"Current session key must be {AesGcmPacketCipher.KeyBytes} bytes.", nameof(currentSessionKey32));
+        }
+
+        if (rekeySalt16.Length != RekeySaltBytes)
+        {
+            throw new ArgumentException($"Rekey salt must be {RekeySaltBytes} bytes.", nameof(rekeySalt16));
+        }
+
+        if (nextKeyEpoch == 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(nextKeyEpoch), "Next key epoch must be greater than zero.");
+        }
+
+        Span<byte> info = stackalloc byte[RekeyHkdfInfoPrefix.Length + 8 + 4 + 4];
+        RekeyHkdfInfoPrefix.CopyTo(info);
+        var offset = RekeyHkdfInfoPrefix.Length;
+        BinaryPrimitives.WriteInt64BigEndian(info.Slice(offset, 8), roleId);
+        offset += 8;
+        BinaryPrimitives.WriteUInt32BigEndian(info.Slice(offset, 4), currentCryptoSeed);
+        offset += 4;
+        BinaryPrimitives.WriteUInt32BigEndian(info.Slice(offset, 4), nextKeyEpoch);
+
+        Span<byte> okm = stackalloc byte[AesGcmPacketCipher.KeyBytes + 4];
+        HKDF.DeriveKey(HashAlgorithmName.SHA256, currentSessionKey32, okm, rekeySalt16, info);
+        nextSessionKey32 = okm[..AesGcmPacketCipher.KeyBytes].ToArray();
+        var rawSeed = BinaryPrimitives.ReadUInt32BigEndian(okm.Slice(AesGcmPacketCipher.KeyBytes, 4));
+        nextCryptoSeed = rawSeed == 0 ? 1u : rawSeed;
+        CryptographicOperations.ZeroMemory(okm);
+    }
+
+    private static ReadOnlySpan<byte> ReconnectResMaskInfoPrefix => "Pixiu-ReconnectRes-Mask-v1"u8;
+
+    /// <summary>
+    /// 在断线无缝重连应答（<c>ReconnectRes</c>）场景下，使用既有 256 位 AEAD 会话密钥通过 <c>HKDF-SHA256</c>
+    /// 派生 20 字节一次性掩码（前 4 字节保护 <c>restoredCryptoSeed</c>，后 16 字节保护轮换后的 <c>newReconnectToken</c>），
+    /// 彻底杜绝重连应答线上明文暴露种子与重连令牌。
+    /// </summary>
+    /// <remarks>
+    /// 仅用于兼容解析旧版 25 字节状态码 2 应答（不含密钥代际号与密钥确认标签，无法检测 Rekey 与断线交错导致的密钥错位）；
+    /// v1.3.2 起网关改用 <see cref="SealReconnectResponse"/> / <see cref="TryOpenReconnectResponse"/> 的 37 字节格式。
+    /// </remarks>
+    public static void DeriveReconnectResponseMask(
+        ReadOnlySpan<byte> sessionKey32,
+        uint currentCryptoSeed,
+        int newRouteVersion,
+        long roleId,
+        Span<byte> mask20)
+    {
+        if (sessionKey32.Length != AesGcmPacketCipher.KeyBytes)
+        {
+            throw new ArgumentException($"Session key must be {AesGcmPacketCipher.KeyBytes} bytes.", nameof(sessionKey32));
+        }
+
+        if (mask20.Length < 20)
+        {
+            throw new ArgumentException("Mask destination span must be at least 20 bytes.", nameof(mask20));
+        }
+
+        Span<byte> salt = stackalloc byte[16];
+        BinaryPrimitives.WriteInt64BigEndian(salt[..8], roleId);
+        BinaryPrimitives.WriteUInt32BigEndian(salt.Slice(8, 4), currentCryptoSeed);
+        BinaryPrimitives.WriteInt32BigEndian(salt.Slice(12, 4), newRouteVersion);
+
+        HKDF.DeriveKey(HashAlgorithmName.SHA256, sessionKey32, mask20[..20], salt, ReconnectResMaskInfoPrefix);
+    }
+
+    /// <summary>传统（v1.3.1 及更早）AEAD 掩码重连应答（状态码 2）负载长度：<c>[0]=2, [1..5] routeVersion, [5..25] 掩码 seed+token</c>（共 25 字节）。</summary>
+    public const int ReconnectResponseLegacyBytes = 25;
+
+    /// <summary>
+    /// 携带密钥代际号与密钥确认标签的 AEAD 掩码重连应答（状态码 2）负载长度（共 37 字节）：
+    /// <c>[0]=2, [1..5] routeVersion BE, [5..25] 掩码 seed+token, [25..29] keyEpoch BE, [29..37] 8 字节密钥确认标签</c>。
+    /// </summary>
+    public const int ReconnectResponseSealedBytes = 37;
+
+    /// <summary>重连应答密钥确认标签字节长度（8 字节截断 <c>HMAC-SHA256</c>）。</summary>
+    public const int ReconnectKeyConfirmationTagBytes = 8;
+
+    private const int ReconnectSealOkmBytes = 20 + 32;
+    private static ReadOnlySpan<byte> ReconnectResSealInfoPrefix => "Pixiu-ReconnectRes-Seal-v2"u8;
+
+    /// <summary>
+    /// 网关侧封装 37 字节 AEAD 重连应答：调用前 <paramref name="response"/> 的 <c>[0..25]</c> 必须已写入明文
+    /// <c>[status=2][routeVersion BE][restoredSeed BE][rotatedToken 16B]</c>；本方法写入 <c>[25..29] keyEpoch</c>，
+    /// 以单次 <c>HKDF-SHA256</c> 输出（Salt 绑定 roleId/seed/routeVersion/keyEpoch，Info 绑定 keyEpoch）同时派生 20 字节掩码与 32 字节 MAC 子密钥，
+    /// 原地掩码 <c>[5..25]</c>，并以 <c>HMAC-SHA256(macKey, response[0..29])</c> 截断 8 字节写入 <c>[29..37]</c> 作为密钥确认标签。
+    /// </summary>
+    /// <param name="sessionKey32">网关暂存会话所持有的 256 位 AEAD 会话密钥（与 <paramref name="keyEpoch"/> 对应）。</param>
+    /// <param name="cryptoSeed">与该代际密钥配套的会话种子（即应答中恢复的种子）。</param>
+    /// <param name="keyEpoch">网关暂存会话当前生效的密钥代际号。</param>
+    /// <param name="roleId">恢复会话的角色 ID。</param>
+    /// <param name="response">至少 <see cref="ReconnectResponseSealedBytes"/> 字节的应答缓冲。</param>
+    public static void SealReconnectResponse(
+        ReadOnlySpan<byte> sessionKey32,
+        uint cryptoSeed,
+        uint keyEpoch,
+        long roleId,
+        Span<byte> response)
+    {
+        if (sessionKey32.Length != AesGcmPacketCipher.KeyBytes)
+        {
+            throw new ArgumentException($"Session key must be {AesGcmPacketCipher.KeyBytes} bytes.", nameof(sessionKey32));
+        }
+
+        if (response.Length < ReconnectResponseSealedBytes)
+        {
+            throw new ArgumentException($"Reconnect response buffer must be at least {ReconnectResponseSealedBytes} bytes.", nameof(response));
+        }
+
+        var routeVersion = BinaryPrimitives.ReadInt32BigEndian(response.Slice(1, 4));
+        BinaryPrimitives.WriteUInt32BigEndian(response.Slice(25, 4), keyEpoch);
+
+        Span<byte> okm = stackalloc byte[ReconnectSealOkmBytes];
+        DeriveReconnectSealMaterial(sessionKey32, cryptoSeed, routeVersion, keyEpoch, roleId, okm);
+        for (var i = 0; i < 20; i++)
+        {
+            response[5 + i] ^= okm[i];
+        }
+
+        ComputeReconnectConfirmationTag(okm[20..], response[..29], response.Slice(29, ReconnectKeyConfirmationTagBytes));
+        CryptographicOperations.ZeroMemory(okm);
+    }
+
+    /// <summary>
+    /// 读取 37 字节 AEAD 重连应答 <c>[25..29]</c> 中网关声明的密钥代际号（供客户端在当前/上一代际密钥之间择一）。
+    /// </summary>
+    public static bool TryReadReconnectResponseKeyEpoch(ReadOnlySpan<byte> response, out uint keyEpoch)
+    {
+        keyEpoch = 0;
+        if (response.Length < ReconnectResponseSealedBytes)
+        {
+            return false;
+        }
+
+        keyEpoch = BinaryPrimitives.ReadUInt32BigEndian(response.Slice(25, 4));
+        return true;
+    }
+
+    /// <summary>
+    /// 客户端侧以选定代际的会话密钥常量时间校验 37 字节 AEAD 重连应答的密钥确认标签，校验通过后还原恢复种子与轮换后的重连令牌。
+    /// </summary>
+    /// <param name="sessionKey32">客户端按 <c>keyEpoch</c> 选定的 256 位会话密钥。</param>
+    /// <param name="cryptoSeed">与该代际密钥配套的会话种子。</param>
+    /// <param name="roleId">恢复会话的角色 ID。</param>
+    /// <param name="response">完整的 <c>ReconnectRes</c> 负载（至少 <see cref="ReconnectResponseSealedBytes"/> 字节）。</param>
+    /// <param name="restoredSeed">校验通过时输出网关恢复的会话种子。</param>
+    /// <param name="rotatedToken16">校验通过时输出轮换后的 16 字节重连令牌。</param>
+    /// <returns>标签匹配返回 <see langword="true"/>；密钥不匹配（如代际错位）或报文被篡改返回 <see langword="false"/>。</returns>
+    public static bool TryOpenReconnectResponse(
+        ReadOnlySpan<byte> sessionKey32,
+        uint cryptoSeed,
+        long roleId,
+        ReadOnlySpan<byte> response,
+        out uint restoredSeed,
+        out byte[] rotatedToken16)
+    {
+        restoredSeed = 0;
+        rotatedToken16 = [];
+        if (sessionKey32.Length != AesGcmPacketCipher.KeyBytes || response.Length < ReconnectResponseSealedBytes)
+        {
+            return false;
+        }
+
+        var routeVersion = BinaryPrimitives.ReadInt32BigEndian(response.Slice(1, 4));
+        var keyEpoch = BinaryPrimitives.ReadUInt32BigEndian(response.Slice(25, 4));
+
+        Span<byte> okm = stackalloc byte[ReconnectSealOkmBytes];
+        Span<byte> expectedTag = stackalloc byte[ReconnectKeyConfirmationTagBytes];
+        DeriveReconnectSealMaterial(sessionKey32, cryptoSeed, routeVersion, keyEpoch, roleId, okm);
+        ComputeReconnectConfirmationTag(okm[20..], response[..29], expectedTag);
+        if (!CryptographicOperations.FixedTimeEquals(expectedTag, response.Slice(29, ReconnectKeyConfirmationTagBytes)))
+        {
+            CryptographicOperations.ZeroMemory(okm);
+            return false;
+        }
+
+        Span<byte> plain = stackalloc byte[20];
+        for (var i = 0; i < 20; i++)
+        {
+            plain[i] = (byte)(response[5 + i] ^ okm[i]);
+        }
+
+        restoredSeed = BinaryPrimitives.ReadUInt32BigEndian(plain[..4]);
+        rotatedToken16 = plain[4..20].ToArray();
+        CryptographicOperations.ZeroMemory(plain);
+        CryptographicOperations.ZeroMemory(okm);
+        return true;
+    }
+
+    private static void DeriveReconnectSealMaterial(
+        ReadOnlySpan<byte> sessionKey32,
+        uint cryptoSeed,
+        int routeVersion,
+        uint keyEpoch,
+        long roleId,
+        Span<byte> okm)
+    {
+        // Salt 绑定 roleId(8) + seed(4) + routeVersion(4) + keyEpoch(4)；Info 再次绑定 keyEpoch，杜绝跨代际密钥混淆
+        Span<byte> salt = stackalloc byte[20];
+        BinaryPrimitives.WriteInt64BigEndian(salt[..8], roleId);
+        BinaryPrimitives.WriteUInt32BigEndian(salt.Slice(8, 4), cryptoSeed);
+        BinaryPrimitives.WriteInt32BigEndian(salt.Slice(12, 4), routeVersion);
+        BinaryPrimitives.WriteUInt32BigEndian(salt.Slice(16, 4), keyEpoch);
+
+        Span<byte> info = stackalloc byte[ReconnectResSealInfoPrefix.Length + 4];
+        ReconnectResSealInfoPrefix.CopyTo(info);
+        BinaryPrimitives.WriteUInt32BigEndian(info[ReconnectResSealInfoPrefix.Length..], keyEpoch);
+
+        HKDF.DeriveKey(HashAlgorithmName.SHA256, sessionKey32, okm[..ReconnectSealOkmBytes], salt, info);
+    }
+
+    private static void ComputeReconnectConfirmationTag(ReadOnlySpan<byte> macKey32, ReadOnlySpan<byte> header29, Span<byte> tag8)
+    {
+        Span<byte> full = stackalloc byte[HmacTagBytes];
+        HMACSHA256.HashData(macKey32, header29, full);
+        full[..ReconnectKeyConfirmationTagBytes].CopyTo(tag8);
+        CryptographicOperations.ZeroMemory(full);
     }
 
     private static ECDiffieHellman ImportPeerPublicKeyP256(ReadOnlySpan<byte> publicKey64)

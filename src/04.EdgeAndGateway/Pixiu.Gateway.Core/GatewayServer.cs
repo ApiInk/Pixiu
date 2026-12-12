@@ -139,7 +139,18 @@ public sealed class GatewayServer : IAsyncDisposable
             sessionFactory: () => new GatewaySession(
                 _options.Protocol,
                 _options.MaxPacketsPerSecPerSession,
-                _options.SessionBurstPackets),
+                _options.SessionBurstPackets,
+                _options.AeadRekeyThreshold,
+                _options.AeadHardSequenceLimit,
+                onRekeyThresholdReached: s => _ = TriggerSessionRekeyAsync(s),
+                onHardSequenceLimitReached: s =>
+                {
+                    Metrics.OnSequenceFenceClosed();
+                    _ = s.CloseAsync(CloseReason.ProtocolError);
+                })
+            {
+                OnExplicitMessageIdReassigned = _ => Metrics.OnExplicitMessageIdReassigned(),
+            },
             filterFactory: () => _options.Protocol.FrameCodec.CreateDecoder(_options.Protocol, OnCrcMismatch),
             onPackage: HandlePacketAsync,
             onConnected: OnSessionConnectedAsync,
@@ -228,9 +239,7 @@ public sealed class GatewayServer : IAsyncDisposable
 
         if (_options.MonitoringHttpPort >= 0)
         {
-            var ep = new IPEndPoint(
-                _options.MonitoringHttpIp is "0.0.0.0" or "Any" or "" ? IPAddress.Any : IPAddress.Parse(_options.MonitoringHttpIp),
-                _options.MonitoringHttpPort);
+            var ep = new IPEndPoint(ParseListenAddress(_options.MonitoringHttpIp), _options.MonitoringHttpPort);
             var adminOpts = _options.EnableAdminHttp
                 ? new AdminHttpOptions
                 {
@@ -243,9 +252,39 @@ public sealed class GatewayServer : IAsyncDisposable
             _monitoringServer = new MonitoringHttpServer(ep, MetricsSampler, adminOpts, staticRoutes);
             _monitoringServer.Start();
         }
+        else
+        {
+            _logger.LogInformation("[Gateway] {GatewayId} embedded monitoring HTTP endpoint is disabled (MonitoringHttpPort < 0); set MonitoringHttpPort >= 0 to enable /health and /metrics.",
+                _options.GatewayId);
+        }
 
         _logger.LogInformation("[Gateway] {GatewayId} started with {Count} listener(s).",
             _options.GatewayId, _options.Transport.Listeners.Count);
+    }
+
+    /// <summary>
+    /// 解析监听 IP 配置：空白、<c>"*"</c>、<c>"0.0.0.0"</c>、<c>"Any"</c> 统一映射为 <see cref="IPAddress.Any"/>，
+    /// <c>"localhost"</c> 映射为 <see cref="IPAddress.Loopback"/>，其余按标准 IP 字面量解析（与节点配置 <c>ValidateIp</c> 白名单保持一致）。
+    /// </summary>
+    internal static IPAddress ParseListenAddress(string? ip)
+    {
+        if (string.IsNullOrWhiteSpace(ip))
+        {
+            return IPAddress.Any;
+        }
+
+        var trimmed = ip.Trim();
+        if (trimmed is "*" or "0.0.0.0" || string.Equals(trimmed, "Any", StringComparison.OrdinalIgnoreCase))
+        {
+            return IPAddress.Any;
+        }
+
+        if (string.Equals(trimmed, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return IPAddress.Loopback;
+        }
+
+        return IPAddress.Parse(trimmed);
     }
 
     private ValueTask OnSessionConnectedAsync(GatewaySession session)
@@ -322,13 +361,61 @@ public sealed class GatewayServer : IAsyncDisposable
                 return;
             }
 
-            // 2. 针对已鉴权且携带非零序列号的数据包执行 64 位滑动窗口防重放校验
-            if (_options.EnableAntiReplay && session.IsAuthenticated && packet.MessageId != 0)
+            // 2. 针对已鉴权数据包执行序号域校验、64 位滑动窗口防重放、AEAD 主动轮换（Rekey）与硬上限围栏
+            if (session.IsAuthenticated)
             {
-                if (!session.ReplayWindow.TryAccept(packet.MessageId))
+                if (packet.ProtoId == GatewayProtoIds.RekeyAck)
                 {
-                    Metrics.OnReplayDropped();
-                    return;
+                    // RekeyAck 使用新代际从 1 重新计数的序号，必须纳入对应代际的防重放窗口，
+                    // 否则已提交后的旧 Ack 可被无限重放触发硬断连。
+                    if (session.IsAeadActive &&
+                        !session.TryAcceptInbound(packet.MessageId, session.UsedPendingKeyForLastPacket))
+                    {
+                        Metrics.OnReplayDropped();
+                        return;
+                    }
+                }
+                else if (session.IsAeadActive)
+                {
+                    // AEAD 模式下强制拒绝 0 序号或侵占服务端推送高位域（Bit 31 = 1）的上行帧，彻底杜绝 Nonce 碰撞
+                    if (packet.MessageId == 0 || (packet.MessageId & GatewaySession.ServerPushSequenceFlag) != 0)
+                    {
+                        Metrics.OnReplayDropped();
+                        return;
+                    }
+
+                    // 触及 AEAD 上行序号硬上限且客户端仍未完成 Rekey 时立即断连熔断，绝不允许 Nonce 回绕
+                    var hardLimit = _options.AeadHardSequenceLimit == 0
+                        ? 0x7FFF_FFF0u
+                        : Math.Min(_options.AeadHardSequenceLimit, 0x7FFF_FFFFu);
+                    if (packet.MessageId >= hardLimit)
+                    {
+                        Metrics.OnSequenceFenceClosed();
+                        await session.CloseAsync(CloseReason.ProtocolError).ConfigureAwait(false);
+                        return;
+                    }
+
+                    // AEAD 模式下无条件强制开启滑动窗口防重放，确保每个 (Key, Seed, ProtoId, MessageId) 严格至多使用一次；
+                    // 副通道与主通道共享密钥/种子/方向域，统一路由至主通道唯一窗口（加锁），杜绝跨通道重放
+                    if (!session.TryAcceptInbound(packet.MessageId, session.UsedPendingKeyForLastPacket))
+                    {
+                        Metrics.OnReplayDropped();
+                        return;
+                    }
+
+                    // 触及软阈值后异步下发 RekeyNotify 触发无缝密钥轮换（不阻断当前帧处理）
+                    if (_options.AeadRekeyThreshold > 0 && packet.MessageId >= _options.AeadRekeyThreshold)
+                    {
+                        FireAndForgetRekey(session);
+                    }
+                }
+                else if (_options.EnableAntiReplay && packet.MessageId != 0)
+                {
+                    if (!session.TryAcceptInbound(packet.MessageId))
+                    {
+                        Metrics.OnReplayDropped();
+                        return;
+                    }
                 }
             }
 
@@ -407,6 +494,14 @@ public sealed class GatewayServer : IAsyncDisposable
 
             case GatewayProtoIds.AuthReq:
             {
+                // 禁止在同一已鉴权连接上重复发起 AuthReq（杜绝旧 RoleId 索引残留与冒名顶替）
+                if (session.IsAuthenticated)
+                {
+                    Metrics.OnReplayDropped();
+                    await session.CloseAsync(CloseReason.ProtocolError).ConfigureAwait(false);
+                    return;
+                }
+
                 if (_authIpLimiter is not null && !_authIpLimiter.TryAcquire(session.RemoteEndPoint))
                 {
                     Metrics.OnRateLimited();
@@ -493,6 +588,14 @@ public sealed class GatewayServer : IAsyncDisposable
 
             case GatewayProtoIds.ReconnectReq:
             {
+                // 与 AuthReq 对称：禁止在已鉴权连接（含已绑定的副通道）上发起重连，杜绝覆盖在线加密上下文与角色路由
+                if (session.IsAuthenticated)
+                {
+                    Metrics.OnReplayDropped();
+                    await session.CloseAsync(CloseReason.ProtocolError).ConfigureAwait(false);
+                    return;
+                }
+
                 // 宽限期内断线无缝重连请求格式：[0..8] roleId 大端, [8..24] reconnectToken (16 字节)
                 var ok = false;
                 HeldSessionRecord? held = null;
@@ -508,19 +611,20 @@ public sealed class GatewayServer : IAsyncDisposable
 
                 var newRouteVersion = ok ? held!.RouteVersion + 1 : 0;
                 var restoredSeed = ok ? held!.CryptoSeed : 0u;
+                var restoredEpoch = ok ? (held!.KeyEpoch == 0 ? 1u : held!.KeyEpoch) : 0u;
                 var newReconnectToken = ok ? SessionHoldManager.GenerateToken() : new byte[SessionHoldManager.TokenLength];
 
                 // 先绑定会话状态与角色路由，再以强制明文发送重连应答（消除客户端收到 ReconnectRes 后立即发包或查询时的多核微秒竞态）：
-                // [0] 成功标志 (1/0), [1..5] newRouteVersion 大端, [5..9] restoredCryptoSeed 大端, [9..25] rotatedReconnectToken (16 字节)
+                // 状态 0/1（25 字节）：[0] 状态, [1..5] newRouteVersion 大端, [5..9] restoredCryptoSeed 大端, [9..25] rotatedReconnectToken (16 字节)
+                // 状态 2（37 字节）：[0]=2, [1..5] newRouteVersion, [5..25] HKDF 掩码 seed+token, [25..29] keyEpoch 大端, [29..37] 8 字节密钥确认标签
                 GatewaySession? kicked = null;
                 if (ok && held is not null)
                 {
                     session.PlayerId = held.PlayerId;
                     session.RoleId = held.RoleId;
-                    session.CryptoSeed = held.CryptoSeed;
-                    session.SessionKeyBytes = held.SessionKey;
+                    session.SetActiveCrypto(held.SessionKey, held.CryptoSeed, restoredEpoch);
                     session.ReconnectToken = newReconnectToken;
-                    session.ReplayWindow = held.ReplayWindow;
+                    session.RestoreReplayWindow(held.ReplayWindow);
                     session.OutboundSequence = held.OutboundSequence;
                     session.CurrentSceneId = held.CurrentSceneId;
                     session.CurrentSceneKey = held.CurrentSceneKey;
@@ -534,12 +638,29 @@ public sealed class GatewayServer : IAsyncDisposable
                 {
                     ValueTask reconnReply;
                     {
-                        Span<byte> resBuf = stackalloc byte[25];
-                        resBuf[0] = ok ? (byte)1 : (byte)0;
+                        var useHkdfMask = ok && held is not null && held.SessionKey.Length == AesGcmPacketCipher.KeyBytes;
+                        Span<byte> resBuf = stackalloc byte[PixiuSecurityPrimitives.ReconnectResponseSealedBytes];
+                        var resLen = useHkdfMask
+                            ? PixiuSecurityPrimitives.ReconnectResponseSealedBytes
+                            : PixiuSecurityPrimitives.ReconnectResponseLegacyBytes;
+                        // 0 = 失败, 1 = 传统明文应答, 2 = AEAD 掩码应答（seed 与新 reconnectToken 均经 HKDF-SHA256 掩码，绝不明文上网；
+                        // 并携带网关暂存密钥代际号与密钥确认标签，客户端据此识别 Rekey 与断线交错导致的新旧密钥错位）
+                        resBuf[0] = !ok ? (byte)0 : (useHkdfMask ? (byte)2 : (byte)1);
                         BinaryPrimitives.WriteInt32BigEndian(resBuf[1..5], newRouteVersion);
                         BinaryPrimitives.WriteUInt32BigEndian(resBuf[5..9], restoredSeed);
                         newReconnectToken.CopyTo(resBuf[9..25]);
-                        reconnReply = session.SendPlaintextControlPacketAsync(GatewayProtoIds.ReconnectRes, packet.MessageId, resBuf);
+
+                        if (useHkdfMask)
+                        {
+                            PixiuSecurityPrimitives.SealReconnectResponse(
+                                held!.SessionKey,
+                                restoredSeed,
+                                restoredEpoch,
+                                held.RoleId,
+                                resBuf);
+                        }
+
+                        reconnReply = session.SendPlaintextControlPacketAsync(GatewayProtoIds.ReconnectRes, packet.MessageId, resBuf[..resLen]);
                     }
 
                     await reconnReply.ConfigureAwait(false);
@@ -551,6 +672,10 @@ public sealed class GatewayServer : IAsyncDisposable
                     {
                         session.IsAuthenticated = false;
                         session.RoleId = 0;
+                        session.PlayerId = 0;
+                        session.ReconnectToken = [];
+                        session.SetActiveCrypto([], 0u, 0u);
+                        session.RestoreReplayWindow(default);
                         Sessions.TryUnbindRole(held.RoleId, session);
                         _holdManager?.TryRestoreHeld(held);
                     }
@@ -626,6 +751,29 @@ public sealed class GatewayServer : IAsyncDisposable
                 return;
             }
 
+            case GatewayProtoIds.RekeyAck:
+            {
+                // 客户端使用新代际密钥加密发送 RekeyAck：[0..4] ackedKeyEpoch 大端
+                var committed = false;
+                if (packet.PayloadSpan.Length >= 4)
+                {
+                    var ackedEpoch = BinaryPrimitives.ReadUInt32BigEndian(packet.PayloadSpan[..4]);
+                    committed = session.TryCommitPendingRekey(ackedEpoch, packet.MessageId);
+                }
+
+                if (committed)
+                {
+                    Metrics.OnSessionRekeyed();
+                }
+                else
+                {
+                    Metrics.OnReplayDropped();
+                    await session.CloseAsync(CloseReason.ProtocolError).ConfigureAwait(false);
+                }
+
+                return;
+            }
+
             default:
                 if (_localHandler is not null)
                 {
@@ -665,13 +813,14 @@ public sealed class GatewayServer : IAsyncDisposable
         GatewaySession? kicked = null;
         if (auth.Success)
         {
+            if (session.RoleId != 0 && session.RoleId != auth.RoleId)
+            {
+                Sessions.TryUnbindRole(session.RoleId, session);
+            }
+
             session.PlayerId = auth.PlayerId;
             session.RoleId = auth.RoleId;
-            session.CryptoSeed = auth.CryptoSeed;
-            if (auth.SessionKey is { Length: > 0 })
-            {
-                session.SessionKeyBytes = auth.SessionKey;
-            }
+            session.SetActiveCrypto(auth.SessionKey ?? [], auth.CryptoSeed, epoch: 1u);
             session.ReconnectToken = reconnectToken;
             session.CurrentSceneId = auth.InitialSceneId;
             session.CurrentSceneKey = auth.InitialSceneKey;
@@ -742,6 +891,44 @@ public sealed class GatewayServer : IAsyncDisposable
     /// 恢复网关为正常对外开放状态（<see cref="GatewayServiceState.Open"/>），<c>/health</c> 自动恢复 200 healthy。
     /// </summary>
     public void ResumeOpen() => Volatile.Write(ref _serviceState, (int)GatewayServiceState.Open);
+
+    /// <summary>
+    /// 主动对指定在线角色会话发起一次透明 AEAD 会话密钥轮换（<see cref="GatewayProtoIds.RekeyNotify"/> -> <see cref="GatewayProtoIds.RekeyAck"/>）。
+    /// 当会话未启用 AEAD 或已有进行中的轮换时返回 <see langword="false"/>。
+    /// </summary>
+    public ValueTask<bool> TriggerSessionRekeyAsync(long roleId, CancellationToken ct = default)
+    {
+        if (!Sessions.TryGetByRoleId(roleId, out var session) || session is null)
+        {
+            return ValueTask.FromResult(false);
+        }
+
+        return TriggerSessionRekeyAsync(session, ct);
+    }
+
+    private static void FireAndForgetRekey(GatewaySession session) => _ = TriggerSessionRekeyAsync(session);
+
+    internal static async ValueTask<bool> TriggerSessionRekeyAsync(GatewaySession session, CancellationToken ct = default)
+    {
+        if (!session.TryBeginRekey(out var nextEpoch, out var rekeySalt16))
+        {
+            return false;
+        }
+
+        try
+        {
+            var payload = new byte[4 + PixiuSecurityPrimitives.RekeySaltBytes];
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(0, 4), nextEpoch);
+            rekeySalt16.CopyTo(payload.AsSpan(4));
+            await session.SendPacketAsync(GatewayProtoIds.RekeyNotify, 0u, payload, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            session.AbortPendingRekey();
+            return false;
+        }
+    }
 
     /// <summary>
     /// 在运行时无损热应用 <see cref="PixiuGatewayNodeConfig"/> 中的动态运营配置（不中断已在线玩家连接）：

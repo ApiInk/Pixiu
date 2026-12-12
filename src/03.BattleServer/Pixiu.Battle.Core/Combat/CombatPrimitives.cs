@@ -139,7 +139,7 @@ public sealed class DeterministicRandom : IRandom
     public int NextInt(int minInclusive, int maxExclusive)
     {
         if (maxExclusive <= minInclusive) return minInclusive;
-        var range = (ulong)(maxExclusive - minInclusive);
+        var range = (ulong)((long)maxExclusive - (long)minInclusive);
         return minInclusive + (int)(NextUInt64() % range);
     }
 

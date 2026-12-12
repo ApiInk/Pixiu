@@ -267,9 +267,13 @@ public sealed class InMemoryNodeRegistry : INodeRegistry
     /// <inheritdoc />
     public bool SetNodeStatus(string nodeId, ClusterNodeStatus status)
     {
-        if (!_nodes.TryGetValue(nodeId, out var existing)) return false;
-        _nodes[nodeId] = existing with { Status = status };
-        return true;
+        // CAS 更新，避免与并发心跳读改写互相覆盖导致心跳时间回退并误驱逐健康节点。
+        while (_nodes.TryGetValue(nodeId, out var existing))
+        {
+            var updated = existing with { Status = status };
+            if (_nodes.TryUpdate(nodeId, updated, existing)) return true;
+        }
+        return false;
     }
 
     /// <summary>导出当前全部节点心跳快照（用于跨 Silo 目录持久化与故障转移恢复）。</summary>
@@ -289,11 +293,14 @@ public sealed class InMemoryNodeRegistry : INodeRegistry
 public sealed class InMemorySceneDirectory : ISceneDirectory
 {
     private readonly ConcurrentDictionary<long, SceneRouteEntry> _scenes = new();
+    private readonly ConcurrentDictionary<long, long> _evictedEpochs = new();
 
     /// <inheritdoc />
     public bool TryRegisterScene(long sceneId, string sceneKey, string battleNodeId, out SceneRouteEntry? entry)
     {
-        var candidate = new SceneRouteEntry(sceneId, sceneKey, battleNodeId, 1, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        // 节点被驱逐后路由条目会被移除，但纪元必须继续单调递增，否则新节点从 1 起算会失去对旧节点的 fencing。
+        var initialEpoch = _evictedEpochs.TryGetValue(sceneId, out var evictedEpoch) ? Math.Max(1L, evictedEpoch + 1) : 1L;
+        var candidate = new SceneRouteEntry(sceneId, sceneKey, battleNodeId, initialEpoch, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         if (_scenes.TryAdd(sceneId, candidate))
         {
             entry = candidate;
@@ -354,9 +361,16 @@ public sealed class InMemorySceneDirectory : ISceneDirectory
         var evicted = new List<SceneRouteEntry>();
         foreach (var kv in _scenes)
         {
-            if (string.Equals(kv.Value.BattleNodeId, battleNodeId, StringComparison.Ordinal) &&
-                _scenes.TryRemove(new KeyValuePair<long, SceneRouteEntry>(kv.Key, kv.Value)))
+            if (!string.Equals(kv.Value.BattleNodeId, battleNodeId, StringComparison.Ordinal)) continue;
+
+            if (_scenes.TryRemove(new KeyValuePair<long, SceneRouteEntry>(kv.Key, kv.Value)))
             {
+                // 路由条目可被清理，但纪元必须留档并单调递增，避免旧节点恢复后与新注册者失去 fencing 关系。
+                var evictedEpoch = kv.Value.OwnerEpoch;
+                _evictedEpochs.AddOrUpdate(
+                    kv.Key,
+                    evictedEpoch,
+                    (_, prevEpoch) => Math.Max(prevEpoch, evictedEpoch));
                 evicted.Add(kv.Value);
             }
         }

@@ -191,6 +191,7 @@ public sealed class BuffContainer
                     return false; // 被同互斥组内更高优先级的已有 Buff 阻挡
                 }
 
+                if (existing.Definition.AttrModifiers.Length > 0) AttrsDirty = true;
                 _buffs.RemoveAt(i);
             }
         }
@@ -283,7 +284,10 @@ public sealed class BuffContainer
             if (inst.Definition.TickIntervalMs > 0)
             {
                 var tickLimit = Math.Min(nowMs, inst.ExpireMs);
-                while (inst.NextTickMs <= tickLimit)
+                // 单帧补帧预算：时钟跳变时不得在一条逻辑帧内执行数万次 DoT/HoT 回调。
+                const int maxCatchUpTicks = 64;
+                var catchUpBudget = maxCatchUpTicks;
+                while (inst.NextTickMs <= tickLimit && catchUpBudget-- > 0)
                 {
                     inst.NextTickMs += inst.Definition.TickIntervalMs;
                     _buffs[i] = inst;
@@ -300,6 +304,13 @@ public sealed class BuffContainer
                     {
                         break;
                     }
+                }
+
+                if (inst.NextTickMs <= tickLimit && i < _buffs.Count && _buffs[i].InstanceId == instId)
+                {
+                    // 预算耗尽后直接对齐到当前时刻，后续帧继续推进，避免单次帧卡死。
+                    inst.NextTickMs = tickLimit + inst.Definition.TickIntervalMs;
+                    _buffs[i] = inst;
                 }
             }
 

@@ -97,8 +97,9 @@ public static class GatewayProtoIds
     public const ushort AuthRes = 1004;
 
     /// <summary>
-    /// 将不可靠 UDP 侧通道绑定至已鉴权 TCP/KCP 主会话的请求协议号；负载格式：<c>[roleId:8B][cryptoSeed:4B]</c>。
+    /// 将不可靠 UDP 侧通道绑定至已鉴权 TCP/KCP 主会话的请求协议号；负载格式：<c>[roleId:8B][reconnectToken:16B]</c>。
     /// </summary>
+    /// <remarks>绑定后侧通道与主会话共享同一套密钥、种子、下行序号空间与上行防重放窗口，客户端必须在两条通道上使用同一个单调上行消息序号游标。</remarks>
     public const ushort BindSideChannelReq = 1005;
 
     /// <summary>
@@ -109,11 +110,22 @@ public static class GatewayProtoIds
     /// <summary>
     /// 宽限期内断线无感重连恢复会话请求协议号；负载格式：<c>[roleId:8B][reconnectToken:16B]</c>。
     /// </summary>
+    /// <remarks>仅允许在尚未鉴权的连接上发起；已鉴权会话重复发送将被网关以 <c>ProtocolError</c> 断开。</remarks>
     public const ushort ReconnectReq = 1007;
 
     /// <summary>
-    /// 闪断重连会话恢复响应协议号。
+    /// 闪断重连会话恢复响应协议号（始终以明文控制帧下发）。
     /// </summary>
+    /// <remarks>
+    /// 负载格式（大端）：
+    /// <list type="bullet">
+    /// <item><description>状态码 0（失败）/ 1（传统明文，共 25 字节）：<c>[0]=status, [1..5] routeVersion, [5..9] restoredSeed, [9..25] rotatedReconnectToken</c>。</description></item>
+    /// <item><description>状态码 2（AEAD 掩码，v1.3.2 起共 37 字节）：<c>[0]=2, [1..5] routeVersion, [5..25] 掩码 seed+token, [25..29] keyEpoch, [29..37] 8 字节密钥确认标签</c>；
+    /// 掩码与标签子密钥来自同一次绑定 keyEpoch 的 HKDF-SHA256 输出（见 <see cref="PixiuSecurityPrimitives.SealReconnectResponse"/>）。
+    /// 客户端按 keyEpoch 在当前与上一代际密钥间择一校验标签；若网关仍停留在 Rekey 前的旧代际，客户端回滚至旧密钥及其出站序号游标；标签不匹配则判定重连失败。
+    /// 旧版 25 字节状态码 2 应答仍可解析（使用当前生效密钥）。</description></item>
+    /// </list>
+    /// </remarks>
     public const ushort ReconnectRes = 1008;
 
     /// <summary>
@@ -131,6 +143,16 @@ public static class GatewayProtoIds
     /// 网关下行维护与停服排空倒计时通知协议号；负载格式：<c>[state:1B(0正常/1维护拒入/2排空倒计时)][countdownSec:4B][reasonUtf8...]</c>。
     /// </summary>
     public const ushort MaintenanceNoticePush = 1011;
+
+    /// <summary>
+    /// 网关下行会话密钥透明轮换通知协议号（在当前密钥代际下加密发送）；负载格式：<c>[nextKeyEpoch:4B BE][rekeySalt:16B]</c>（共 20 字节）。
+    /// </summary>
+    public const ushort RekeyNotify = 1012;
+
+    /// <summary>
+    /// 客户端上行会话密钥轮换确认协议号（必须使用新派生密钥代际且 <c>MessageId = 1</c> 加密发送）；负载格式：<c>[ackedKeyEpoch:4B BE]</c>（共 4 字节）。
+    /// </summary>
+    public const ushort RekeyAck = 1013;
 
     /// <summary>
     /// 战斗服实时模拟协议默认号段下界（含）。

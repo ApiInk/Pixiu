@@ -23,6 +23,9 @@ namespace Pixiu.Outer.Grains;
 /// </remarks>
 public sealed class OuterIngressServer : IOuterGatewayPushSink, IAsyncDisposable
 {
+    /// <summary>业务自定义外围控制面 RPC 允许注册的最小编号（<c>1..999</c> 保留给框架内置 <c>OuterRpcIds</c>）。</summary>
+    public const ushort CustomRpcMinId = 1000;
+
     private const string RelayPeerPrefix = "__silo-relay:";
 
     private readonly IGrainFactory _grains;
@@ -35,6 +38,8 @@ public sealed class OuterIngressServer : IOuterGatewayPushSink, IAsyncDisposable
     private readonly IOnlineRoleTracker? _onlineRoleTracker;
     private readonly ConcurrentDictionary<string, byte> _registeredGateways = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, InternalRpcClient> _relayClients = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<ushort, CustomInternalRpcHandler> _customRpcHandlers = new();
+    private volatile CustomInternalRpcHandler? _fallbackCustomRpcHandler;
     private readonly SemaphoreSlim _relayConnectLock = new(1, 1);
     private CancellationTokenSource? _heartbeatCts;
     private Task? _heartbeatTask;
@@ -138,6 +143,33 @@ public sealed class OuterIngressServer : IOuterGatewayPushSink, IAsyncDisposable
 
         return "127.0.0.1";
     }
+
+    /// <summary>
+    /// 注册业务自定义外围控制面 RPC 处理器（支持 <c>rpcId &gt;= 1000</c>；<c>1..999</c> 保留给框架内置 <see cref="OuterRpcIds"/>）。
+    /// </summary>
+    public void RegisterCustomRpcHandler(ushort rpcId, CustomInternalRpcHandler handler)
+    {
+        if (rpcId < CustomRpcMinId)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(rpcId),
+                rpcId,
+                $"OuterIngressServer custom RPC ID must be >= {CustomRpcMinId} (1..{CustomRpcMinId - 1} are reserved for framework OuterRpcIds).");
+        }
+
+        ArgumentNullException.ThrowIfNull(handler);
+        _customRpcHandlers[rpcId] = handler;
+    }
+
+    /// <summary>
+    /// 注销指定编号的业务自定义外围控制面 RPC 处理器。
+    /// </summary>
+    public bool UnregisterCustomRpcHandler(ushort rpcId) => _customRpcHandlers.TryRemove(rpcId, out _);
+
+    /// <summary>
+    /// 设置兜底的业务自定义外围控制面 RPC 处理器（当收到未单独注册且 <c>rpcId &gt;= 1000</c> 的控制面 RPC 时调用；传 <see langword="null"/> 清除）。
+    /// </summary>
+    public void SetFallbackCustomRpcHandler(CustomInternalRpcHandler? handler) => _fallbackCustomRpcHandler = handler;
 
     /// <summary>
     /// 启动内部 RPC 监听器，并开启集群目录自注册心跳循环（供动态 Mesh 发现与跨 Silo 转发路由使用）。
@@ -614,7 +646,7 @@ public sealed class OuterIngressServer : IOuterGatewayPushSink, IAsyncDisposable
                 break;
 
             case InternalFrameKind.RpcRequest:
-                _ = DispatchRpcAsync(conn, peerNodeId, roleId, sceneId, protoId, msgId, payloadCopy);
+                _ = DispatchRpcAsync(conn, peerNodeId, roleId, sceneId, protoId, msgId, payloadCopy, traceId);
                 break;
         }
 
@@ -672,8 +704,10 @@ public sealed class OuterIngressServer : IOuterGatewayPushSink, IAsyncDisposable
         long sceneId,
         ushort rpcId,
         uint corrId,
-        byte[] payload)
+        byte[] payload,
+        long traceId)
     {
+        var responded = false;
         try
         {
             Interlocked.Increment(ref _rpcsHandled);
@@ -871,9 +905,23 @@ public sealed class OuterIngressServer : IOuterGatewayPushSink, IAsyncDisposable
                 }
 
                 default:
-                    statusFlags = 0;
-                    replyBytes = [];
+                {
+                    if (rpcId >= CustomRpcMinId &&
+                        (_customRpcHandlers.TryGetValue(rpcId, out var customHandler) ||
+                         (customHandler = _fallbackCustomRpcHandler) is not null))
+                    {
+                        var customReq = new CustomInternalRpcRequest(peerNodeId, rpcId, roleId, sceneId, payload, traceId);
+                        var customRes = await customHandler(customReq, CancellationToken.None).ConfigureAwait(false);
+                        statusFlags = customRes.Success ? (byte)1 : (byte)0;
+                        replyBytes = customRes.Payload.IsEmpty ? [] : customRes.Payload.ToArray();
+                    }
+                    else
+                    {
+                        statusFlags = 0;
+                        replyBytes = [];
+                    }
                     break;
+                }
             }
 
             if (!conn.IsClosed)
@@ -887,13 +935,32 @@ public sealed class OuterIngressServer : IOuterGatewayPushSink, IAsyncDisposable
                     replyBytes,
                     flags: statusFlags).ConfigureAwait(false);
             }
+
+            // 仅当正常应答已成功写入发送队列（或连接已关闭无需应答）后才标记，若应答编码/写入本身抛错则仍允许补发一次失败应答
+            responded = true;
         }
-        catch
+        catch (Exception ex)
         {
-            if (!conn.IsClosed)
+            // 单 RPC 故障隔离边界：记录结构化异常日志（含 TraceId），并在尚未应答时补发一次失败应答，杜绝重复应答
+            _logger.LogError(
+                ex,
+                "[OuterIngress] Unhandled exception dispatching internal RPC (rpcId={RpcId}, peer={Peer}, roleId={RoleId}, sceneId={SceneId}, traceId={TraceId}, responded={Responded}).",
+                rpcId, peerNodeId, roleId, sceneId, traceId, responded);
+
+            if (!responded && !conn.IsClosed)
             {
-                await conn.SendFrameAsync(InternalFrameKind.RpcResponse, rpcId, corrId, roleId, sceneId, [], flags: 0)
-                    .ConfigureAwait(false);
+                try
+                {
+                    await conn.SendFrameAsync(InternalFrameKind.RpcResponse, rpcId, corrId, roleId, sceneId, [], flags: 0)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception sendEx)
+                {
+                    _logger.LogWarning(
+                        sendEx,
+                        "[OuterIngress] Failed to send failure response for internal RPC (rpcId={RpcId}, peer={Peer}, corrId={CorrId}).",
+                        rpcId, peerNodeId, corrId);
+                }
             }
         }
     }

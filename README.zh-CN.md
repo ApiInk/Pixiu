@@ -13,7 +13,7 @@
 [![TFM](https://img.shields.io/badge/.NET-10.0%20LTS%20%7C%2011.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
 [![NativeAOT](https://img.shields.io/badge/NativeAOT-0%20Warnings-success)](#实测性能基准完整条件披露)
 [![Orleans](https://img.shields.io/badge/Orleans-10.0-68217A)](https://learn.microsoft.com/dotnet/orleans/)
-[![Tests](https://img.shields.io/badge/Tests-129%2F129%20Dual--TFM-brightgreen)](#本项目已验证范围与已知工程边界证据地图)
+[![Tests](https://img.shields.io/badge/Tests-145%2F145%20Dual--TFM-brightgreen)](#本项目已验证范围与已知工程边界证据地图)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 </div>
@@ -25,7 +25,7 @@
 `Pixiu` 将传统宣传口号收敛为每一项均可查证代码、配置条件与自动化单测的工程机制：
 
 - **NativeAOT 实时网络与战斗热路径**：`TCP` / `UDP` / **100% 自研洁净室零 GC `PixiuKcpEngine`** / `WebSocket(WSS)` 四协议同进程网关、Sparse-Set ECS、支持全实体类别观察者（玩家/NPC/宠物/观战）的双环迟滞 AOI 与三级因果同步，全部支持真 **NativeAOT** 单文件编译（CI 强制校验 **0 条 `IL2xxx`/`IL3xxx` 裁剪警告**、**0 托管 `Host.dll` 残留**及 ELF64/PE64 原生文件头）。
-- **分级持久性 WAL 与数据库本地事务精确一次结算**：`FileWalOutbox` 与 `SegmentedWalOutbox` 底层采用无用户态缓冲的 `SafeFileHandle`（`RandomAccess.Write`）直写 OS 页缓存，消除 `SIGKILL` / `kill -9` 强杀丢尾；通过 `WalDurabilityMode`（进程崩溃安全 / 批量组提交 `fsync` / 逐条落盘 `fsync` + POSIX 父目录 `fsync`）配合 L1 `IdempotencyLedger` 热缓存与 **L2 下游数据库本地事务唯一约束**（`AdoNetTransactionalInbox` / `AdoNetTransactionalSettlementProcessorBase`，`ON CONFLICT DO NOTHING` / `INSERT OR IGNORE`），在重复投递、Grain 重启与内存账本窗口溢出下实现零双入账。
+- **分级持久性 WAL 与单库本地事务精确一次结算**：`FileWalOutbox` 与 `SegmentedWalOutbox` 底层采用无用户态缓冲的 `SafeFileHandle`（`RandomAccess.Write`）直写 OS 页缓存，消除 `SIGKILL` / `kill -9` 强杀丢尾；通过 `WalDurabilityMode`（进程崩溃安全 / 批量组提交 `fsync` / 逐条落盘 `fsync` + POSIX 父目录 `fsync`）将**至少一次（At-Least-Once）**事件投递与 L1 `IdempotencyLedger` 热缓存、**L2 单库本地事务唯一约束**（`AdoNetTransactionalInbox` / `AdoNetTransactionalSettlementProcessorBase`，`ON CONFLICT DO NOTHING` / `INSERT OR IGNORE`）结合，在重复投递、Grain 重启与窗口溢出下实现**单库资产精确一次生效（Exactly-Once Effect）**（跨库/跨聚合交易需在业务层收口至单库事务或引入 TCC/Saga 补偿协议）。
 - **`net10.0` (LTS) + `net11.0` 双目标长期支持与单包开箱体验**：全系框架库同时编译并测试通过 **`.NET 10.0`（LTS 长期支持至 2028-11）** 与 **`.NET 11.0`（STS）**。安装 **`Pixiu`** 1 个懒人包即可获得完整 Pure-AOT 能力与源生成器（**0 个 `Orleans` 或 `Google.Protobuf` 运行时依赖**），仅在 Orleans Silo 宿主工程按需加引 `Pixiu.Outer.Orleans`。
 
 ---
@@ -71,7 +71,7 @@ flowchart LR
 
 ## 核心特性
 
-- **NativeAOT 多协议边缘网关（`Pixiu.Gateway`）**：`TCP` / `UDP` / **100% 自研洁净室零 GC `PixiuKcpEngine`**（$O(1)$ 序列号环形槽位表 + `ArrayPool` 载荷租借 + 栈上多帧合包，100% 兼容 24 字节小端标准 KCP 线格式）/ `WebSocket(WSS)` 同进程共存；**默认安全关闭（`AllowInsecureDevAuth = false`）**，内置 `HmacTicketGatewayAuthenticator` 常量时间验签 + `ECDH (NIST P-256) + HKDF-SHA256` 前向安全会话密钥协商（零明文密钥/种子/重连令牌上网）；上下行方向域隔离 `AES-256-GCM` AEAD + 64 位防重放窗口 + 15s 免排队无缝重连；128 位令牌绑定 UDP 副通道卸载、MTU 硬切分微合包、3 级 QoS、`LoginAdmissionController` 开服排队、OpenTelemetry `ActivitySource`/`Meter` 与 Prometheus `/metrics`。
+- **NativeAOT 多协议边缘网关（`Pixiu.Gateway`）**：`TCP` / `UDP` / **100% 自研洁净室零 GC `PixiuKcpEngine`**（$O(1)$ 序列号环形槽位表 + `ArrayPool` 载荷租借 + 栈上多帧合包，已通过与官方原版 C `skywind3000/kcp` v1.7 `ikcp.c` 的真跨实现 P/Invoke 互操作实证）/ `WebSocket(WSS)` 同进程共存；**默认安全关闭（`AllowInsecureDevAuth = false`）**，内置 `HmacTicketGatewayAuthenticator` 常量时间验签 + `ECDH (NIST P-256) + HKDF-SHA256` 前向安全会话密钥协商（零明文密钥/种子/重连令牌上网）；上下行方向域隔离 `AES-256-GCM` AEAD（Bit 31 彻底隔离服务端主动推送与客户端回包序号、AEAD 强制防重放、`RekeyNotify 1012`/`RekeyAck 1013` 无感自动 `HKDF-SHA256` 密钥轮换与硬上限熔断围栏）+ 15s 免排队无缝重连；128 位令牌绑定 UDP 副通道卸载、MTU 硬切分微合包、3 级 QoS、`LoginAdmissionController` 开服排队、OpenTelemetry `ActivitySource`/`Meter` 与 Prometheus `/metrics`。
 - **NativeAOT 通用仿真、全观察者 AOI 与 GAS-Lite 战斗引擎（`Pixiu.Battle`）**：代际句柄 Sparse-Set Lite-ECS；支持任意 `EntityKind`（玩家/NPC/怪物/宠物/观战镜头）作为观察者的稠密槽位双环迟滞 AOI（稳态 `0.0 B/tick`）；三级因果同步；**零 GC GAS-Lite 技能管线**（`AbilityTimelineRunner` + 多充能 `ChargeCooldownTable`、`SpatialTargetQuery`、防穿模 `ProjectileArena`、FIFO `DamageShieldBar`、带递归硬熔断的 `CombatHookPipeline`）；哈希时间轮与日历 Cron/懒重置/活动窗口调度；零 GC A* 寻路反作弊。
 - **分布式控制面与分级防丢持久化（`Pixiu.Core`）**：28B 多路复用 `InternalRpc`、防脑裂 `LeasedSnowflakeIdGenerator`（集群租约分配 + 启动撞号检测 + 到期 `10s` 强制隔离冷却 + 分区失联无锁熔断）、`OwnerEpoch` CAS 场景路由、带不可逆提交点语义的 `SceneHandoffCoordinator`、`WriteBehindStore`、无缓冲 `FileWalOutbox`/`SegmentedWalOutbox`、`WalOutboxRelay` 与 `AdoNetTransactionalInbox`。
 - **零耦合 Orleans 10 外围业务集群（`Pixiu.Outer.Orleans`）**：`OuterPlaneBridge` <-> `OuterIngressServer`、支持 `IClusterDirectoryStateStore` 跨 Silo 故障切换状态恢复的 `ClusterDirectoryGrain`、`SessionAnchorGrain`、`InMemoryOnlineRoleTracker`（含 `VerifyViaSessionAnchorOnLocalMiss` 跨 Silo 二次核验）、`SettlementConsumerGrain` + `AdoNetTransactionalSettlementProcessorBase` 与 `ScheduledJobCoordinatorGrain`。
@@ -88,17 +88,19 @@ flowchart LR
 
 | 能力域 | 精确工程契约与生效前提条件 | 仓库内可查证测试与代码证据 |
 | :--- | :--- | :--- |
-| **玩家资产精确一次结算（Exact-Once）** | `WalOutboxRelay` 负责**至少一次（At-Least-Once）**重传投递；真正的**精确一次入账**必须同时启用 **L1**（进程内有界 `IdempotencyLedger` 热缓存挡住高频重传）**+ L2**（下游数据库在同一本地事务内对 `event_id` 唯一约束执行 `ON CONFLICT DO NOTHING` / `INSERT OR IGNORE` 并更新资产，见 [`AdoNetTransactionalInbox`](src/01.Framework/Pixiu.Core/Persistence/AdoNetTransactionalInbox.cs)）。仅靠内存 `IdempotencyLedger` 在进程重启或环形窗口溢出后无法单独承担最终幂等责任。 | [`WalDurabilityAndTransactionalInboxTests.cs`](tests/Pixiu.Tests/Persistence/WalDurabilityAndTransactionalInboxTests.cs)（真实 SQLite 覆盖重复投递、Grain 重启、L1 窗口溢出与事务中途异常回滚 4 条路径零双入账） |
+| **单库精确一次结算 vs 跨库交易边界** | • **默认接线说明**：开箱即用宿主与脚手架默认注入内存 `RingBufferBattleEventSink`（含 `OverwrittenCount` 溢出计数）与占位 `DefaultSettlementEventProcessor` 以便零数据库体验；生产资产落库**必须显式接入** `IWalOutbox` + `WalOutboxRelay` + `AdoNetTransactionalSettlementProcessorBase`。<br>• **事件传输层**（`IWalOutbox` + `WalOutboxRelay`）为**至少一次（At-Least-Once）**投递；**单库资产结算层**通过 L1 `IdempotencyLedger` + **L2 [`AdoNetTransactionalInbox`](src/01.Framework/Pixiu.Core/Persistence/AdoNetTransactionalInbox.cs)** 同事务 `UNIQUE(event_id)` 实现**单库精确一次生效（Exactly-Once Effect）**。<br>• **明确边界**：`WAL + Inbox` **不等同于分布式 ACID 事务**；跨分库/跨聚合交易（如玩家 A ↔ B 跨库交易）仍需单库收口或 TCC/Saga 预留补偿。 | [`WalDurabilityAndTransactionalInboxTests.cs`](tests/Pixiu.Tests/Persistence/WalDurabilityAndTransactionalInboxTests.cs)（真实 SQLite 覆盖重复投递、Grain 重启、L1 窗口溢出与事务中途异常回滚 4 条路径零双入账） |
 | **WAL 进程崩溃安全 vs 物理断电安全** | 取决于 [`WalDurabilityMode`](src/01.Framework/Pixiu.Core/Persistence/WalOutboxAndIdempotency.cs) 配置：<br>• `ProcessCrashSafe` *(默认)*：无缓冲 `RandomAccess.Write` 直写 OS 页缓存——**进程崩溃或 `kill -9` 强杀零丢尾部**，但整机物理断电可能丢失 OS 尚未刷盘的脏页；<br>• `GroupCommit`：`WalOutboxRelay` 每批次集中调用 `Flush(flushToDisk: true)`——兼顾高吞吐与批量级断电边界；<br>• `FsyncEveryWrite`：每次 `Append` 强制物理盘 `fsync` + 压缩替换后执行 POSIX 父目录 `fsync`——单条已返回记录具备完整断电持久性（吞吐受限于磁盘物理 IOPS）。任何撕裂尾均在启动恢复时经 CRC32 自动校验并安全截断。 | [`WalDurabilityAndTransactionalInboxTests.cs`](tests/Pixiu.Tests/Persistence/WalDurabilityAndTransactionalInboxTests.cs)（真实子进程追加 555 条记录后 `Process.Kill()` 强杀 100% 恢复 + 撕裂尾注入截断自愈） |
-| **接入鉴权与传输加密边界** | • `GatewayOptions.AllowInsecureDevAuth` 默认为 **`false`**（未注册鉴权器直接启动即抛异常拒绝裸奔）。<br>• `LcgXorPacketCipher` **仅为轻量字节流混淆，绝非密码学加密**。<br>• 公网生产环境**必须**启用 `HmacTicketGatewayAuthenticator` + `AuthenticateWithTicketAsync`（`ECDH P-256 + HKDF-SHA256` 前向安全协商）+ `AesGcmPacketCipher`（256 位 AEAD）或 `wss://` TLS 1.3。 | [`CleanRoomKcpAndSecurityTests.cs`](tests/Pixiu.Tests/TransportAndSecurity/CleanRoomKcpAndSecurityTests.cs)（原始 TCP 抓包实证链路上 0 明文密钥/种子/令牌字节，防重放与篡改拦截） |
+| **接入鉴权、AEAD 域隔离与自动 Rekey** | • `GatewayOptions.AllowInsecureDevAuth` 默认 **`false`**（拒绝无鉴权裸奔）；`LcgXorPacketCipher` **仅为混淆，绝非密码学加密**。<br>• 启用 `AesGcmPacketCipher`（`ECDH P-256 + HKDF-SHA256`）后，Bit 31（`0x8000_0000`）隔离服务端主动推送与客户端回包序号、无条件强制开启 `ReplayWindow64`、`RekeyNotify(1012)`/`RekeyAck(1013)` 在 `AeadRekeyThreshold` 处无感轮换会话密钥，并在 `AeadHardSequenceLimit` 熔断断连绝不回绕 Nonce。 | [`CleanRoomKcpAndSecurityTests.cs`](tests/Pixiu.Tests/TransportAndSecurity/CleanRoomKcpAndSecurityTests.cs)（原始 TCP 抓包零明文密钥、Bit-31 与强制防重放拦截、多代际无丢包自动 Rekey 与硬上限熔断验证） |
+| **KCP 跨实现真实互操作验证** | 纯 C# 自研零 GC `PixiuKcpEngine` 在测试期现场编译官方 MIT 原版 C **`skywind3000/kcp` v1.7 (`ikcp.c`)**（仅存于 `tests/`，绝不进入任何 `Pixiu.*` NuGet 包）进行真实双向 P/Invoke 互操作验证。 | [`NativeKcpInteropTests.cs`](tests/Pixiu.Tests/TransportAndSecurity/NativeKcpInteropTests.cs)（C# ↔ 官方 C `ikcp.c`：25% 丢包/重复/乱序 + 24 KB 18 分片消息模式、32 KB 丢包流模式、双向零窗口 `WASK(83)`/`WINS(84)` 恢复） |
 | **分布式脑裂围栏、故障切换与雪花 ID** | • 多节点雪花 ID 全局不撞号的前提是使用 `LeasedSnowflakeIdGenerator`（接入 `OrleansWorkerIdLeaseProvider` 或外部存储），具备启动撞号拒绝（`strictPreferred`）、租约到期 `10s` 强制隔离冷却（大于回拨容忍 + 逻辑借位上限）与分区失联无锁熔断。<br>• 多 Silo 部署下，必须为 `ClusterDirectoryGrain` 注入共享持久化存储 [`IClusterDirectoryStateStore`](src/05.OuterCluster/Pixiu.Outer.Abstractions/OuterContracts.cs)（对接 Redis/DB），确保承载目录的 Silo 宕机切换后 `SceneRoute.OwnerEpoch` 与 `WorkerId` 租约零丢失。 | [`ClusterChaosAndAoiTests.cs`](tests/Pixiu.Tests/Cluster/ClusterChaosAndAoiTests.cs)（双 Silo 集群 + `DeterministicTcpChaosProxy` TCP 黑洞分区 + 杀 Silo 故障切换 + `OwnerEpoch` CAS + `SceneHandoffCoordinator` Phase 4/5 故障注入） |
 | **源生成器安全与防 DoS 边界** | `[PixiuBinary]` 在分配数组/`List<T>` 前按 `count * MinElementWireBytes` 校验剩余报文长度（阻断单包伪造 `65535` 触发 LOH 内存放大 DoS），集合超 `65535` 显式抛 `InvalidDataException` 拒绝静默截断，嵌套类型限制 `MaxDecodeDepth = 32`。 | [`GeneratorHardeningAndFuzzTests.cs`](tests/Pixiu.Tests/Generators/GeneratorHardeningAndFuzzTests.cs)（1,000 次随机消息往返属性测试 + 30 组随机协议编译 + 2,000 次畸形字节流/语法 Fuzz） |
-| **真 NativeAOT 与双框架 CI 门禁** | 开启 `TreatWarningsAsErrors=true`，CI 在 **`net10.0` 与 `net11.0` 双运行时**执行全部 **129 项测试**并上传 `.trx` 报告；显式带 `-r linux-x64` / `-r win-x64` 发布双宿主，强制断言 `0` AOT 警告、产物目录**不存在托管 `Host.dll`**、校验 ELF64/PE64 原生魔数与二进制体积并写入构建摘要。 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) & [`.github/workflows/publish-nuget.yml`](.github/workflows/publish-nuget.yml) |
+| **真 NativeAOT 与双框架 CI 门禁** | 开启 `TreatWarningsAsErrors=true`，CI 在 **`net10.0` 与 `net11.0` 双运行时**执行全部 **145 项测试**并上传 `.trx` 报告；显式带 `-r linux-x64` / `-r win-x64` 发布双宿主，强制断言 `0` AOT 警告、产物目录**不存在托管 `Host.dll`**、校验 ELF64/PE64 原生魔数与二进制体积并写入构建摘要。 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) & [`.github/workflows/publish-nuget.yml`](.github/workflows/publish-nuget.yml) |
 
 ### 2. 已知架构边界与使用注意
-1. **单场景实例单线程 Tick**：单个 `EcsSceneInstance` 在单条逻辑线程内无锁确定性推进；大规模并发通过多场景/多线分片或多 `BattleNodeServer` 进程横向扩展，而非在单场景内部多线程并发读写组件数组。
-2. **内网控制面网络信任假设**：`InternalRpc`（`Gateway <-> Battle <-> Outer`）与 `MonitoringHttpServer` 设计运行于受控内网 VPC / 环回网络，未内置双向 mTLS，**严禁直接暴露于公网**（详见 [SECURITY.md](SECURITY.md)）。
-3. **仓库默认基准为单机环回**：随仓归档的 [`benchmarks/results/win11-local-1.3.0.txt`](benchmarks/results/win11-local-1.3.0.txt) 为单机 `127.0.0.1` 环回实测（压测客户端协程与服务端共享主机 CPU 核心与进程 GC 统计）；跨云主机双 VM 物理隔离压测与 24h+ `--mode soak` 长稳测试方法详见 [`benchmarks/README.md`](benchmarks/README.md)。
+1. **单场景实例单线程 Tick**：单个 `EcsSceneInstance` 在单条逻辑线程内无锁确定性推进，不能将同一场景的 ECS 计算自动分散到几十个 CPU 核心；横向扩展依靠多场景/多线分片、多 `BattleNodeServer` 节点与场景迁移。超大规模单场景集中混战（数百至上千人同图混战）仍受单线程算力与广播带宽约束，需由业务层按玩法策略设计同屏策略并开展专项压测。
+2. **不内置跨库分布式 ACID 事务**：`IWalOutbox` + `AdoNetTransactionalInbox` 保证事件“至少一次投递”与“单库本地事务精确一次生效”；跨分库/跨玩家双聚合原子交易仍需业务层采用单库收口或 TCC/Saga 预留补偿协议。
+3. **内网控制面网络信任假设**：`InternalRpc`（`Gateway <-> Battle <-> Outer`）与 `MonitoringHttpServer` 设计运行于受控内网 VPC / 环回网络，未内置双向 mTLS，**严禁直接暴露于公网**（详见 [SECURITY.md](SECURITY.md)）。
+4. **仓库默认基准为单机环回**：随仓归档的 [`benchmarks/results/win11-local-1.3.0.txt`](benchmarks/results/win11-local-1.3.0.txt) 为单机 `127.0.0.1` 环回实测（压测客户端协程与服务端共享主机 CPU 核心与进程 GC 统计）；跨云主机双 VM 物理隔离压测与 24h+ `--mode soak` 长稳测试方法详见 [`benchmarks/README.md`](benchmarks/README.md)。
 
 ---
 
@@ -120,7 +122,7 @@ dotnet new pixiu-demo -n MyPixiuDemo
 
 ---
 
-## 全系 9 包矩阵（锁步版本 `1.3.0` · 双目标框架 `net10.0` + `net11.0`）
+## 全系 9 包矩阵（锁步版本 `1.3.2` · 双目标框架 `net10.0` + `net11.0`）
 
 | 序号 | NuGet PackageId | 最新版本 | 包含内容与适用进程 | AOT |
 | ---: | :--- | :---: | :--- | :---: |

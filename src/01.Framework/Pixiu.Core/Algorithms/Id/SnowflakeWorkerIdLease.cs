@@ -132,6 +132,13 @@ public sealed class InMemoryWorkerIdLeaseManager : ISnowflakeWorkerIdLeaseProvid
                     string.Equals(slot.NodeId, nodeId, StringComparison.Ordinal) &&
                     (preferredWorkerId < 0 || preferredWorkerId == existingId))
                 {
+                    // 同 nodeId 重启无法与旧进程区分：租约过期后的强制隔离冷却同样适用，避免逻辑借位时间重叠导致 ID 撞号。
+                    if (now >= slot.ExpiresUnixMs)
+                    {
+                        var quarantineUntil = Math.Max(slot.QuarantinedUntilUnixMs, slot.ExpiresUnixMs + _quarantineCooldownMs);
+                        if (now < quarantineUntil) return null;
+                    }
+
                     slot.LeaseEpoch = ++_globalEpochCounter;
                     slot.AcquiredUnixMs = now;
                     slot.ExpiresUnixMs = now + ttlMs;
@@ -289,7 +296,8 @@ public sealed class InMemoryWorkerIdLeaseManager : ISnowflakeWorkerIdLeaseProvid
 
         // 租约已自然过期但尚未登记隔离截止时间：按“过期时刻 + 冷却窗口”计算隔离截止时刻
         var effectiveQuarantineUntil = Math.Max(slot.QuarantinedUntilUnixMs, slot.ExpiresUnixMs + _quarantineCooldownMs);
-        if (now < effectiveQuarantineUntil && !string.Equals(slot.NodeId, requestingNodeId, StringComparison.Ordinal))
+        // 同 nodeId 的新进程无法与旧进程区分，冷却期内同样禁止复用，避免逻辑借位区间重叠导致 ID 撞号。
+        if (now < effectiveQuarantineUntil)
         {
             return false;
         }

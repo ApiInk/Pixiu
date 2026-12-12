@@ -192,6 +192,9 @@ public sealed class HeldSessionRecord
     /// <summary>断线时刻的服务端下行消息序号游标，重连恢复后继续单调递增以避免 AES-GCM Nonce 重用。</summary>
     public uint OutboundSequence { get; init; }
 
+    /// <summary>断线时刻的会话密钥代际号（Rekey 轮换递增），重连恢复后继续单调递增。</summary>
+    public uint KeyEpoch { get; init; } = 1;
+
     /// <summary>产生本暂存快照的原始网关会话 ID，用于精确消除竞态误删。</summary>
     internal long SourceSessionId { get; init; }
 }
@@ -280,8 +283,9 @@ public sealed class SessionHoldManager
             BattleNodeId = session.BattleNodeId,
             RouteVersion = session.RouteVersion,
             ExpireAtTimestamp = Stopwatch.GetTimestamp() + _graceTicks,
-            ReplayWindow = session.ReplayWindow,
+            ReplayWindow = session.SnapshotReplayWindow(),
             OutboundSequence = session.OutboundSequence,
+            KeyEpoch = session.KeyEpoch,
             SourceSessionId = session.SessionId,
         };
 

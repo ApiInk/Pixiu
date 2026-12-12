@@ -56,6 +56,61 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    private static readonly DiagnosticDescriptor SkippedNonWritableMemberDiagnostic = new(
+        id: "PIXIU010",
+        title: "[PixiuBinary] 跳过不可写成员（readonly / init / 非 public setter）",
+        messageFormat: "[PixiuBinary] 类型 '{0}' 的成员 '{1}' 为 {2}，不会被编解码；若需参与序列化请改为 public 可写字段/属性，若有意忽略请标注 [PixiuIgnore]",
+        category: "Pixiu.Protocol",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    private readonly struct EquatableArray<T> : IEquatable<EquatableArray<T>>, IEnumerable<T>
+    {
+        private readonly ImmutableArray<T> _array;
+
+        public EquatableArray(ImmutableArray<T> array) => _array = array.IsDefault ? ImmutableArray<T>.Empty : array;
+
+        public int Length => _array.IsDefault ? 0 : _array.Length;
+
+        public T this[int index] => _array[index];
+
+        public ImmutableArray<T>.Enumerator GetEnumerator() => (_array.IsDefault ? ImmutableArray<T>.Empty : _array).GetEnumerator();
+
+        IEnumerator<T> IEnumerable<T>.GetEnumerator() => ((IEnumerable<T>)(_array.IsDefault ? ImmutableArray<T>.Empty : _array)).GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => ((System.Collections.IEnumerable)(_array.IsDefault ? ImmutableArray<T>.Empty : _array)).GetEnumerator();
+
+        public bool Equals(EquatableArray<T> other)
+        {
+            var a = _array.IsDefault ? ImmutableArray<T>.Empty : _array;
+            var b = other._array.IsDefault ? ImmutableArray<T>.Empty : other._array;
+            if (a.Length != b.Length) return false;
+            var cmp = EqualityComparer<T>.Default;
+            for (var i = 0; i < a.Length; i++)
+            {
+                if (!cmp.Equals(a[i], b[i])) return false;
+            }
+            return true;
+        }
+
+        public override bool Equals(object? obj) => obj is EquatableArray<T> other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var a = _array.IsDefault ? ImmutableArray<T>.Empty : _array;
+            var cmp = EqualityComparer<T>.Default;
+            unchecked
+            {
+                var h = 17;
+                for (var i = 0; i < a.Length; i++)
+                {
+                    h = (h * 31) + (a[i] is null ? 0 : cmp.GetHashCode(a[i]!));
+                }
+                return h;
+            }
+        }
+    }
+
     private enum FieldKind : byte
     {
         Unsupported = 0,
@@ -78,7 +133,7 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
         List = 17,
     }
 
-    private sealed class MemberSpec
+    private sealed class MemberSpec : IEquatable<MemberSpec>
     {
         public readonly string Name;
         public readonly FieldKind Kind;
@@ -91,6 +146,12 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
         public readonly bool IsElementNullableRef;
         public readonly int MinElementWireBytes;
 
+        /// <summary>
+        /// 访问视图下标：<c>-1</c> 表示直接以 <c>this.Name</c> / <c>__res.Name</c> 访问；
+        /// <c>&gt;= 0</c> 表示该成员已被派生类同名成员（<c>new</c>）隐藏，需经由强转到声明基类的局部视图变量访问。
+        /// </summary>
+        public readonly int AccessorIndex;
+
         public MemberSpec(
             string name,
             FieldKind kind,
@@ -101,7 +162,8 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
             bool isNullableRef = false,
             bool isElementNullableRef = false,
             int minElementWireBytes = 0,
-            string elementDeclTypeFullName = "")
+            string elementDeclTypeFullName = "",
+            int accessorIndex = -1)
         {
             Name = name;
             Kind = kind;
@@ -113,10 +175,144 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
             IsNullableRef = isNullableRef;
             IsElementNullableRef = isElementNullableRef;
             MinElementWireBytes = minElementWireBytes;
+            AccessorIndex = accessorIndex;
+        }
+
+        public MemberSpec WithAccessorIndex(int accessorIndex) =>
+            accessorIndex == AccessorIndex
+                ? this
+                : new MemberSpec(
+                    Name,
+                    Kind,
+                    TypeFullName,
+                    ElementKind,
+                    ElementTypeFullName,
+                    EnumUnderlyingForElement,
+                    IsNullableRef,
+                    IsElementNullableRef,
+                    MinElementWireBytes,
+                    ElementDeclTypeFullName,
+                    accessorIndex);
+
+        /// <summary>编码/尺寸计算阶段的成员访问表达式。</summary>
+        public string SelfExpr => AccessorIndex < 0 ? "this." + Name : "__view" + AccessorIndexText + "." + Name;
+
+        /// <summary>解码阶段对结果实例的成员赋值表达式。</summary>
+        public string ResExpr => AccessorIndex < 0 ? "__res." + Name : "__rview" + AccessorIndexText + "." + Name;
+
+        private string AccessorIndexText => AccessorIndex.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        public bool Equals(MemberSpec? other) =>
+            other is not null &&
+            string.Equals(Name, other.Name, StringComparison.Ordinal) &&
+            Kind == other.Kind &&
+            string.Equals(TypeFullName, other.TypeFullName, StringComparison.Ordinal) &&
+            ElementKind == other.ElementKind &&
+            string.Equals(ElementTypeFullName, other.ElementTypeFullName, StringComparison.Ordinal) &&
+            string.Equals(ElementDeclTypeFullName, other.ElementDeclTypeFullName, StringComparison.Ordinal) &&
+            EnumUnderlyingForElement == other.EnumUnderlyingForElement &&
+            IsNullableRef == other.IsNullableRef &&
+            IsElementNullableRef == other.IsElementNullableRef &&
+            MinElementWireBytes == other.MinElementWireBytes &&
+            AccessorIndex == other.AccessorIndex;
+
+        public override bool Equals(object? obj) => Equals(obj as MemberSpec);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                var h = StringComparer.Ordinal.GetHashCode(Name);
+                h = (h * 31) + (int)Kind;
+                h = (h * 31) + StringComparer.Ordinal.GetHashCode(TypeFullName);
+                h = (h * 31) + (int)ElementKind;
+                h = (h * 31) + StringComparer.Ordinal.GetHashCode(ElementDeclTypeFullName);
+                h = (h * 31) + MinElementWireBytes;
+                h = (h * 31) + AccessorIndex;
+                return h;
+            }
         }
     }
 
-    private sealed class TypeModel
+    /// <summary>
+    /// 纯数据形式的诊断信息（不持有 <see cref="Location"/>/<see cref="ISymbol"/> 等编译期对象），
+    /// 使增量管线模型具备值相等语义，从而真正命中 Roslyn 增量缓存。
+    /// </summary>
+    private sealed class DiagnosticInfo : IEquatable<DiagnosticInfo>
+    {
+        public readonly DiagnosticDescriptor Descriptor;
+        public readonly EquatableArray<string> MessageArgs;
+        public readonly string? FilePath;
+        public readonly Microsoft.CodeAnalysis.Text.TextSpan Span;
+        public readonly Microsoft.CodeAnalysis.Text.LinePositionSpan LineSpan;
+
+        private DiagnosticInfo(
+            DiagnosticDescriptor descriptor,
+            EquatableArray<string> messageArgs,
+            string? filePath,
+            Microsoft.CodeAnalysis.Text.TextSpan span,
+            Microsoft.CodeAnalysis.Text.LinePositionSpan lineSpan)
+        {
+            Descriptor = descriptor;
+            MessageArgs = messageArgs;
+            FilePath = filePath;
+            Span = span;
+            LineSpan = lineSpan;
+        }
+
+        public static DiagnosticInfo Create(DiagnosticDescriptor descriptor, Location? location, params string[] messageArgs)
+        {
+            string? path = null;
+            var span = default(Microsoft.CodeAnalysis.Text.TextSpan);
+            var lineSpan = default(Microsoft.CodeAnalysis.Text.LinePositionSpan);
+            if (location is not null && location.IsInSource)
+            {
+                var mapped = location.GetLineSpan();
+                path = location.SourceTree?.FilePath ?? mapped.Path;
+                span = location.SourceSpan;
+                lineSpan = mapped.Span;
+            }
+
+            return new DiagnosticInfo(descriptor, new EquatableArray<string>(messageArgs.ToImmutableArray()), path, span, lineSpan);
+        }
+
+        public bool IsError => Descriptor.DefaultSeverity == DiagnosticSeverity.Error;
+
+        public Diagnostic ToDiagnostic()
+        {
+            var location = FilePath is null ? Location.None : Location.Create(FilePath, Span, LineSpan);
+            var args = new object[MessageArgs.Length];
+            for (var i = 0; i < args.Length; i++)
+            {
+                args[i] = MessageArgs[i];
+            }
+
+            return Diagnostic.Create(Descriptor, location, args);
+        }
+
+        public bool Equals(DiagnosticInfo? other) =>
+            other is not null &&
+            string.Equals(Descriptor.Id, other.Descriptor.Id, StringComparison.Ordinal) &&
+            MessageArgs.Equals(other.MessageArgs) &&
+            string.Equals(FilePath, other.FilePath, StringComparison.Ordinal) &&
+            Span.Equals(other.Span) &&
+            LineSpan.Equals(other.LineSpan);
+
+        public override bool Equals(object? obj) => Equals(obj as DiagnosticInfo);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                var h = StringComparer.Ordinal.GetHashCode(Descriptor.Id);
+                h = (h * 31) + MessageArgs.GetHashCode();
+                h = (h * 31) + Span.GetHashCode();
+                return h;
+            }
+        }
+    }
+
+    private sealed class TypeModel : IEquatable<TypeModel>
     {
         public readonly string NamespaceName;
         public readonly string SafeFileName;
@@ -125,9 +321,10 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
         public readonly string DeclarationKeyword; // "struct", "record struct", "class", "record class"
         public readonly bool IsValueType;
         public readonly bool HasBinaryBaseType;
-        public readonly ImmutableArray<(string Keyword, string Name)> EnclosingTypes;
-        public readonly ImmutableArray<MemberSpec> Members;
-        public readonly ImmutableArray<Diagnostic> Diagnostics;
+        public readonly EquatableArray<(string Keyword, string Name)> EnclosingTypes;
+        public readonly EquatableArray<MemberSpec> Members;
+        public readonly EquatableArray<string> ViewTypes; // 被隐藏基类成员所需的强转视图类型（全限定名）
+        public readonly EquatableArray<DiagnosticInfo> Diagnostics;
 
         public TypeModel(
             string namespaceName,
@@ -139,7 +336,8 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
             bool hasBinaryBaseType,
             ImmutableArray<(string Keyword, string Name)> enclosingTypes,
             ImmutableArray<MemberSpec> members,
-            ImmutableArray<Diagnostic> diagnostics)
+            ImmutableArray<string> viewTypes,
+            ImmutableArray<DiagnosticInfo> diagnostics)
         {
             NamespaceName = namespaceName;
             SafeFileName = safeFileName;
@@ -148,9 +346,37 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
             DeclarationKeyword = declarationKeyword;
             IsValueType = isValueType;
             HasBinaryBaseType = hasBinaryBaseType;
-            EnclosingTypes = enclosingTypes;
-            Members = members;
-            Diagnostics = diagnostics;
+            EnclosingTypes = new EquatableArray<(string Keyword, string Name)>(enclosingTypes);
+            Members = new EquatableArray<MemberSpec>(members);
+            ViewTypes = new EquatableArray<string>(viewTypes);
+            Diagnostics = new EquatableArray<DiagnosticInfo>(diagnostics);
+        }
+
+        public bool Equals(TypeModel? other) =>
+            other is not null &&
+            string.Equals(NamespaceName, other.NamespaceName, StringComparison.Ordinal) &&
+            string.Equals(SafeFileName, other.SafeFileName, StringComparison.Ordinal) &&
+            string.Equals(TypeName, other.TypeName, StringComparison.Ordinal) &&
+            string.Equals(TypeFullName, other.TypeFullName, StringComparison.Ordinal) &&
+            string.Equals(DeclarationKeyword, other.DeclarationKeyword, StringComparison.Ordinal) &&
+            IsValueType == other.IsValueType &&
+            HasBinaryBaseType == other.HasBinaryBaseType &&
+            EnclosingTypes.Equals(other.EnclosingTypes) &&
+            Members.Equals(other.Members) &&
+            ViewTypes.Equals(other.ViewTypes) &&
+            Diagnostics.Equals(other.Diagnostics);
+
+        public override bool Equals(object? obj) => Equals(obj as TypeModel);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                var h = StringComparer.Ordinal.GetHashCode(TypeFullName);
+                h = (h * 31) + Members.GetHashCode();
+                h = (h * 31) + Diagnostics.GetHashCode();
+                return h;
+            }
         }
     }
 
@@ -167,10 +393,10 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
             if (model is null) return;
             foreach (var diag in model.Diagnostics)
             {
-                spc.ReportDiagnostic(diag);
+                spc.ReportDiagnostic(diag.ToDiagnostic());
             }
 
-            if (model.Diagnostics.Any(static d => d.Severity == DiagnosticSeverity.Error))
+            if (model.Diagnostics.Any(static d => d.IsError))
             {
                 return;
             }
@@ -188,7 +414,7 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
             return null;
         }
 
-        var diagnostics = ImmutableArray.CreateBuilder<Diagnostic>();
+        var diagnostics = ImmutableArray.CreateBuilder<DiagnosticInfo>();
 
         var hasGeneric = typeSymbol.IsGenericType;
         var hasValidCtor = typeSymbol.IsValueType ||
@@ -224,75 +450,173 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
 
         if (typeSymbol.IsAbstract || typeSymbol.IsStatic || hasGeneric || !hasValidCtor)
         {
-            diagnostics.Add(Diagnostic.Create(UnsupportedTypeKindDiagnostic, typeDecl.Identifier.GetLocation(), typeSymbol.Name));
+            diagnostics.Add(DiagnosticInfo.Create(UnsupportedTypeKindDiagnostic, typeDecl.Identifier.GetLocation(), typeSymbol.Name));
         }
 
         if (!isAllPartial)
         {
-            diagnostics.Add(Diagnostic.Create(MustBePartialDiagnostic, typeDecl.Identifier.GetLocation(), typeSymbol.Name));
+            diagnostics.Add(DiagnosticInfo.Create(MustBePartialDiagnostic, typeDecl.Identifier.GetLocation(), typeSymbol.Name));
         }
 
         enclosing.Reverse();
 
-        var members = ImmutableArray.CreateBuilder<MemberSpec>();
-        foreach (var m in typeSymbol.GetMembers())
+        var collected = new List<(INamedTypeSymbol DeclType, MemberSpec Spec)>();
+        var ignoredBaseSlots = new HashSet<IPropertySymbol>(SymbolEqualityComparer.Default);
+        var overrideBaseSlots = new HashSet<IPropertySymbol>(SymbolEqualityComparer.Default);
+
+        // 先扫描派生链中的 override，记录哪些基类虚属性已被重写或标注 [PixiuIgnore]
+        var hierarchy = EnumerateTypeHierarchyBaseFirst(typeSymbol);
+        for (var h = hierarchy.Count - 1; h >= 0; h--)
         {
-            if (m.IsStatic || m.IsImplicitlyDeclared || m.DeclaredAccessibility != Accessibility.Public)
+            foreach (var m in hierarchy[h].GetMembers())
             {
-                continue;
+                if (m is IPropertySymbol p && p.IsOverride && p.OverriddenProperty is not null)
+                {
+                    var root = p.OverriddenProperty;
+                    while (root.OverriddenProperty is not null)
+                    {
+                        root = root.OverriddenProperty;
+                    }
+                    overrideBaseSlots.Add(root);
+                    if (HasAttribute(p, PixiuIgnoreAttrName))
+                    {
+                        ignoredBaseSlots.Add(root);
+                    }
+                }
             }
+        }
 
-            if (HasAttribute(m, PixiuIgnoreAttrName))
+        foreach (var declType in hierarchy)
+        {
+            var isCurrentType = SymbolEqualityComparer.Default.Equals(declType, typeSymbol);
+            foreach (var m in declType.GetMembers())
             {
-                continue;
-            }
+                if (m.IsStatic || m.IsImplicitlyDeclared || m.DeclaredAccessibility != Accessibility.Public)
+                {
+                    continue;
+                }
 
-            ITypeSymbol? memberType;
-            Location? memberLoc;
-            if (m is IFieldSymbol field)
-            {
-                if (field.IsConst || field.IsReadOnly) continue;
-                memberType = field.Type;
-                memberLoc = field.Locations.FirstOrDefault();
+                if (m is IPropertySymbol ovProp && ovProp.IsOverride)
+                {
+                    // 虚属性重写共享基类槽位，避免重复序列化
+                    continue;
+                }
+
+                if (HasAttribute(m, PixiuIgnoreAttrName))
+                {
+                    continue;
+                }
+
+                if (m is IPropertySymbol baseProp && ignoredBaseSlots.Contains(baseProp))
+                {
+                    continue;
+                }
+
+                ITypeSymbol? memberType;
+                Location? memberLoc;
+                if (m is IFieldSymbol field)
+                {
+                    if (field.IsConst) continue;
+                    if (field.IsReadOnly)
+                    {
+                        diagnostics.Add(DiagnosticInfo.Create(
+                            SkippedNonWritableMemberDiagnostic,
+                            (isCurrentType ? field.Locations.FirstOrDefault() : null) ?? typeDecl.Identifier.GetLocation(),
+                            typeSymbol.Name,
+                            isCurrentType ? field.Name : $"{declType.Name}.{field.Name}",
+                            "readonly 字段"));
+                        continue;
+                    }
+                    memberType = field.Type;
+                    memberLoc = field.Locations.FirstOrDefault();
+                }
+                else if (m is IPropertySymbol prop)
+                {
+                    if (prop.IsIndexer || prop.GetMethod is null) continue;
+                    if (prop.GetMethod.DeclaredAccessibility != Accessibility.Public) continue;
+                    if (prop.SetMethod is null)
+                    {
+                        // 仅对自动只读属性（存在编译器生成的 backing field）发出 PIXIU010；纯计算只读属性允许静默跳过
+                        if (HasAutoPropertyBackingField(declType, prop.Name))
+                        {
+                            diagnostics.Add(DiagnosticInfo.Create(
+                                SkippedNonWritableMemberDiagnostic,
+                                (isCurrentType ? prop.Locations.FirstOrDefault() : null) ?? typeDecl.Identifier.GetLocation(),
+                                typeSymbol.Name,
+                                isCurrentType ? prop.Name : $"{declType.Name}.{prop.Name}",
+                                "get-only 自动属性"));
+                        }
+                        continue;
+                    }
+                    if (prop.SetMethod.IsInitOnly || prop.SetMethod.DeclaredAccessibility != Accessibility.Public)
+                    {
+                        diagnostics.Add(DiagnosticInfo.Create(
+                            SkippedNonWritableMemberDiagnostic,
+                            (isCurrentType ? prop.Locations.FirstOrDefault() : null) ?? typeDecl.Identifier.GetLocation(),
+                            typeSymbol.Name,
+                            isCurrentType ? prop.Name : $"{declType.Name}.{prop.Name}",
+                            prop.SetMethod.IsInitOnly ? "init-only 属性" : "非 public setter 属性"));
+                        continue;
+                    }
+                    memberType = prop.Type;
+                    memberLoc = prop.Locations.FirstOrDefault();
+                }
+                else
+                {
+                    continue;
+                }
+
+                if (memberType.TypeKind == TypeKind.Error)
+                {
+                    diagnostics.Add(DiagnosticInfo.Create(
+                        UnsupportedMemberTypeDiagnostic,
+                        (isCurrentType ? memberLoc : null) ?? typeDecl.Identifier.GetLocation(),
+                        typeSymbol.Name,
+                        m.Name,
+                        memberType.ToDisplayString()));
+                    continue;
+                }
+
+                var spec = ClassifyMember(m.Name, memberType);
+                if (spec.Kind == FieldKind.Unsupported)
+                {
+                    diagnostics.Add(DiagnosticInfo.Create(
+                        UnsupportedMemberTypeDiagnostic,
+                        (isCurrentType ? memberLoc : null) ?? typeDecl.Identifier.GetLocation(),
+                        typeSymbol.Name,
+                        m.Name,
+                        memberType.ToDisplayString()));
+                    continue;
+                }
+
+                collected.Add((declType, spec));
             }
-            else if (m is IPropertySymbol prop)
+        }
+
+        // 处理派生类通过 `new` 隐藏基类同名成员的情况：按名字从后向前追踪最新可见成员，
+        // 被隐藏的基类成员通过显式强转到声明基类的局部视图变量（__viewN / __rviewN）访问，确保两者均被无损序列化
+        var viewTypes = ImmutableArray.CreateBuilder<string>();
+        var viewTypeToIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+        var shadowedNames = new HashSet<string>(StringComparer.Ordinal);
+        var finalMembers = new MemberSpec[collected.Count];
+        for (var i = collected.Count - 1; i >= 0; i--)
+        {
+            var (declType, spec) = collected[i];
+            if (!shadowedNames.Add(spec.Name))
             {
-                if (prop.IsIndexer || prop.GetMethod is null || prop.SetMethod is null) continue;
-                if (prop.GetMethod.DeclaredAccessibility != Accessibility.Public) continue;
-                if (prop.SetMethod.DeclaredAccessibility != Accessibility.Public) continue;
-                if (prop.SetMethod.IsInitOnly) continue;
-                memberType = prop.Type;
-                memberLoc = prop.Locations.FirstOrDefault();
+                var declFullName = declType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                if (!viewTypeToIndex.TryGetValue(declFullName, out var viewIdx))
+                {
+                    viewIdx = viewTypes.Count;
+                    viewTypes.Add(declFullName);
+                    viewTypeToIndex[declFullName] = viewIdx;
+                }
+                finalMembers[i] = spec.WithAccessorIndex(viewIdx);
             }
             else
             {
-                continue;
+                finalMembers[i] = spec;
             }
-
-            if (memberType.TypeKind == TypeKind.Error)
-            {
-                diagnostics.Add(Diagnostic.Create(
-                    UnsupportedMemberTypeDiagnostic,
-                    memberLoc ?? typeDecl.Identifier.GetLocation(),
-                    typeSymbol.Name,
-                    m.Name,
-                    memberType.ToDisplayString()));
-                continue;
-            }
-
-            var spec = ClassifyMember(m.Name, memberType);
-            if (spec.Kind == FieldKind.Unsupported)
-            {
-                diagnostics.Add(Diagnostic.Create(
-                    UnsupportedMemberTypeDiagnostic,
-                    memberLoc ?? typeDecl.Identifier.GetLocation(),
-                    typeSymbol.Name,
-                    m.Name,
-                    memberType.ToDisplayString()));
-                continue;
-            }
-
-            members.Add(spec);
         }
 
         var ns = typeSymbol.ContainingNamespace.IsGlobalNamespace
@@ -310,8 +634,37 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
             typeSymbol.IsValueType,
             hasBinaryBase,
             enclosing.ToImmutable(),
-            members.ToImmutable(),
+            finalMembers.ToImmutableArray(),
+            viewTypes.ToImmutable(),
             diagnostics.ToImmutable());
+    }
+
+    private static bool HasAutoPropertyBackingField(INamedTypeSymbol declType, string propertyName)
+    {
+        var backingName = "<" + propertyName + ">k__BackingField";
+        foreach (var member in declType.GetMembers(backingName))
+        {
+            if (member is IFieldSymbol { IsImplicitlyDeclared: true })
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<INamedTypeSymbol> EnumerateTypeHierarchyBaseFirst(INamedTypeSymbol typeSymbol)
+    {
+        var chain = new List<INamedTypeSymbol>();
+        var curr = typeSymbol;
+        while (curr is not null &&
+               curr.SpecialType != SpecialType.System_Object &&
+               curr.SpecialType != SpecialType.System_ValueType)
+        {
+            chain.Add(curr);
+            curr = curr.BaseType;
+        }
+        chain.Reverse();
+        return chain;
     }
 
     private static bool HasBinaryBaseType(INamedTypeSymbol typeSymbol)
@@ -492,31 +845,41 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
                 }
 
                 var sum = 0;
-                foreach (var m in named.GetMembers())
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var decl in EnumerateTypeHierarchyBaseFirst(named))
                 {
-                    if (m.IsStatic || m.IsImplicitlyDeclared || m.DeclaredAccessibility != Accessibility.Public) continue;
-                    if (HasAttribute(m, PixiuIgnoreAttrName)) continue;
+                    foreach (var m in decl.GetMembers())
+                    {
+                        if (m.IsStatic || m.IsImplicitlyDeclared || m.DeclaredAccessibility != Accessibility.Public) continue;
+                        if (HasAttribute(m, PixiuIgnoreAttrName))
+                        {
+                            seen.Add(m.Name);
+                            continue;
+                        }
 
-                    ITypeSymbol? mt = null;
-                    if (m is IFieldSymbol f && !f.IsConst && !f.IsReadOnly)
-                    {
-                        mt = f.Type;
-                    }
-                    else if (m is IPropertySymbol p &&
-                             !p.IsIndexer &&
-                             p.GetMethod is { DeclaredAccessibility: Accessibility.Public } &&
-                             p.SetMethod is { DeclaredAccessibility: Accessibility.Public, IsInitOnly: false })
-                    {
-                        mt = p.Type;
+                        ITypeSymbol? mt = null;
+                        if (m is IFieldSymbol f && !f.IsConst && !f.IsReadOnly)
+                        {
+                            mt = f.Type;
+                        }
+                        else if (m is IPropertySymbol p &&
+                                 !p.IsIndexer &&
+                                 p.GetMethod is { DeclaredAccessibility: Accessibility.Public } &&
+                                 p.SetMethod is { DeclaredAccessibility: Accessibility.Public, IsInitOnly: false })
+                        {
+                            mt = p.Type;
+                        }
+
+                        if (mt is null || !seen.Add(m.Name)) continue;
+                        sum += ComputeMinWireBytesRecursive(mt.WithNullableAnnotation(NullableAnnotation.NotAnnotated), visited);
+                        if (sum >= 65536)
+                        {
+                            sum = 65536;
+                            break;
+                        }
                     }
 
-                    if (mt is null) continue;
-                    sum += ComputeMinWireBytesRecursive(mt.WithNullableAnnotation(NullableAnnotation.NotAnnotated), visited);
-                    if (sum >= 65536)
-                    {
-                        sum = 65536;
-                        break;
-                    }
+                    if (sum >= 65536) break;
                 }
 
                 visited.Remove(named);
@@ -610,10 +973,14 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
         sb.AppendLine($"{bodyIndent}public {newMod}int GetEncodedSize() => GetEncodedSize(0);");
         sb.AppendLine();
 
-        sb.AppendLine($"{bodyIndent}/// <summary>精确计算当前对象大端序二进制编码后的总字节长度（带嵌套递归深度保护）。</summary>");
+        sb.AppendLine($"{bodyIndent}/// <summary>精确计算当前对象大端序二进制编码后的总字节长度（带嵌套递归深度保护；按静态类型编译期绑定，非多态分派）。</summary>");
         sb.AppendLine($"{bodyIndent}public {newMod}int GetEncodedSize(int depth)");
         sb.AppendLine($"{bodyIndent}{{");
         sb.AppendLine($"{bodyIndent}    if (depth > MaxDecodeDepth) __PixiuThrowDepth();");
+        for (var v = 0; v < model.ViewTypes.Length; v++)
+        {
+            sb.AppendLine($"{bodyIndent}    var __view{v} = ({model.ViewTypes[v]})this;");
+        }
         sb.AppendLine($"{bodyIndent}    var __size = 0;");
         for (var idx = 0; idx < model.Members.Length; idx++)
         {
@@ -624,7 +991,7 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
         sb.AppendLine();
 
         // 2. Encode(Span<byte>), Encode(Span<byte>, ref int), Encode(Span<byte>, ref int, int), ToBytes()
-        sb.AppendLine($"{bodyIndent}/// <summary>将当前对象零反射大端序编码写入目标字节切片，返回写入总字节数。</summary>");
+        sb.AppendLine($"{bodyIndent}/// <summary>将当前对象零反射大端序编码写入目标字节切片，返回写入总字节数（按静态类型编译期绑定，非多态分派）。</summary>");
         sb.AppendLine($"{bodyIndent}[MethodImpl(MethodImplOptions.AggressiveInlining)]");
         sb.AppendLine($"{bodyIndent}public {newMod}int Encode(Span<byte> destination)");
         sb.AppendLine($"{bodyIndent}{{");
@@ -639,10 +1006,14 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
         sb.AppendLine($"{bodyIndent}public {newMod}void Encode(Span<byte> destination, ref int offset) => Encode(destination, ref offset, 0);");
         sb.AppendLine();
 
-        sb.AppendLine($"{bodyIndent}/// <summary>将当前对象从指定游标位置写入目标字节切片并推进游标（带嵌套递归深度保护）。</summary>");
+        sb.AppendLine($"{bodyIndent}/// <summary>将当前对象从指定游标位置写入目标字节切片并推进游标（带嵌套递归深度保护；按静态类型编译期绑定，非多态分派）。</summary>");
         sb.AppendLine($"{bodyIndent}public {newMod}void Encode(Span<byte> destination, ref int offset, int depth)");
         sb.AppendLine($"{bodyIndent}{{");
         sb.AppendLine($"{bodyIndent}    if (depth > MaxDecodeDepth) __PixiuThrowDepth();");
+        for (var v = 0; v < model.ViewTypes.Length; v++)
+        {
+            sb.AppendLine($"{bodyIndent}    var __view{v} = ({model.ViewTypes[v]})this;");
+        }
         for (var idx = 0; idx < model.Members.Length; idx++)
         {
             EmitWriteMember(sb, bodyIndent + "    ", model.Members[idx], idx);
@@ -680,6 +1051,10 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
         sb.AppendLine($"{bodyIndent}    if (depth > MaxDecodeDepth) __PixiuThrowDepth();");
         sb.AppendLine($"{bodyIndent}    if ((uint)offset > (uint)source.Length) __PixiuThrowEof();");
         sb.AppendLine($"{bodyIndent}    var __res = new {model.TypeName}();");
+        for (var v = 0; v < model.ViewTypes.Length; v++)
+        {
+            sb.AppendLine($"{bodyIndent}    var __rview{v} = ({model.ViewTypes[v]})__res;");
+        }
         for (var idx = 0; idx < model.Members.Length; idx++)
         {
             EmitReadMember(sb, bodyIndent + "    ", model.Members[idx], idx);
@@ -707,21 +1082,22 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
             return;
         }
 
+        var self = m.SelfExpr;
         switch (m.Kind)
         {
             case FieldKind.String:
-                sb.AppendLine($"{ind}{{ var __slen_{idx} = string.IsNullOrEmpty(this.{m.Name}) ? 0 : Encoding.UTF8.GetByteCount(this.{m.Name}); if (__slen_{idx} > ushort.MaxValue) __PixiuThrowLengthOverflow(\"{m.Name}\"); __size += 2 + __slen_{idx}; }}");
+                sb.AppendLine($"{ind}{{ var __slen_{idx} = string.IsNullOrEmpty({self}) ? 0 : Encoding.UTF8.GetByteCount({self}); if (__slen_{idx} > ushort.MaxValue) __PixiuThrowLengthOverflow(\"{m.Name}\"); __size += 2 + __slen_{idx}; }}");
                 break;
 
             case FieldKind.ByteArray:
-                sb.AppendLine($"{ind}{{ var __blen_{idx} = this.{m.Name}?.Length ?? 0; if (__blen_{idx} > ushort.MaxValue) __PixiuThrowLengthOverflow(\"{m.Name}\"); __size += 2 + __blen_{idx}; }}");
+                sb.AppendLine($"{ind}{{ var __blen_{idx} = {self}?.Length ?? 0; if (__blen_{idx} > ushort.MaxValue) __PixiuThrowLengthOverflow(\"{m.Name}\"); __size += 2 + __blen_{idx}; }}");
                 break;
 
             case FieldKind.NestedBinary:
                 if (m.IsNullableRef)
-                    sb.AppendLine($"{ind}__size += this.{m.Name} is null ? 1 : 1 + this.{m.Name}.GetEncodedSize(depth + 1);");
+                    sb.AppendLine($"{ind}__size += {self} is null ? 1 : 1 + {self}.GetEncodedSize(depth + 1);");
                 else
-                    sb.AppendLine($"{ind}__size += this.{m.Name}.GetEncodedSize(depth + 1);");
+                    sb.AppendLine($"{ind}__size += {self}.GetEncodedSize(depth + 1);");
                 break;
 
             case FieldKind.Array:
@@ -730,9 +1106,9 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
                 var countProp = m.Kind == FieldKind.Array ? "Length" : "Count";
                 var maxCount = m.MinElementWireBytes == 0 ? MaxZeroWireElementCollectionCount : ushort.MaxValue;
                 sb.AppendLine($"{ind}__size += 2;");
-                sb.AppendLine($"{ind}if (this.{m.Name} is not null)");
+                sb.AppendLine($"{ind}if ({self} is not null)");
                 sb.AppendLine($"{ind}{{");
-                sb.AppendLine($"{ind}    var __cnt_{idx} = this.{m.Name}.{countProp};");
+                sb.AppendLine($"{ind}    var __cnt_{idx} = {self}.{countProp};");
                 sb.AppendLine($"{ind}    if (__cnt_{idx} > {maxCount}) __PixiuThrowLengthOverflow(\"{m.Name}\");");
                 var elemFixed = GetPrimitiveByteSize(m.ElementKind == FieldKind.Enum ? m.EnumUnderlyingForElement : m.ElementKind);
                 if (elemFixed > 0)
@@ -745,15 +1121,15 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
                     sb.AppendLine($"{ind}    {{");
                     if (m.ElementKind == FieldKind.String)
                     {
-                        sb.AppendLine($"{ind}        var __es = this.{m.Name}[__i]; var __esLen = string.IsNullOrEmpty(__es) ? 0 : Encoding.UTF8.GetByteCount(__es); if (__esLen > ushort.MaxValue) __PixiuThrowLengthOverflow(\"{m.Name}\"); __size += 2 + __esLen;");
+                        sb.AppendLine($"{ind}        var __es = {self}[__i]; var __esLen = string.IsNullOrEmpty(__es) ? 0 : Encoding.UTF8.GetByteCount(__es); if (__esLen > ushort.MaxValue) __PixiuThrowLengthOverflow(\"{m.Name}\"); __size += 2 + __esLen;");
                     }
                     else if (m.IsElementNullableRef)
                     {
-                        sb.AppendLine($"{ind}        var __en = this.{m.Name}[__i]; __size += __en is null ? 1 : 1 + __en.GetEncodedSize(depth + 1);");
+                        sb.AppendLine($"{ind}        var __en = {self}[__i]; __size += __en is null ? 1 : 1 + __en.GetEncodedSize(depth + 1);");
                     }
                     else
                     {
-                        sb.AppendLine($"{ind}        __size += this.{m.Name}[__i].GetEncodedSize(depth + 1);");
+                        sb.AppendLine($"{ind}        __size += {self}[__i].GetEncodedSize(depth + 1);");
                     }
                     sb.AppendLine($"{ind}    }}");
                 }
@@ -765,39 +1141,40 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
 
     private static void EmitWriteMember(StringBuilder sb, string ind, MemberSpec m, int idx)
     {
+        var self = m.SelfExpr;
         if (m.Kind == FieldKind.Enum)
         {
-            EmitWritePrimitive(sb, ind, m.ElementKind, $"({GetCSharpPrimitiveKeyword(m.ElementKind)})this.{m.Name}");
+            EmitWritePrimitive(sb, ind, m.ElementKind, $"({GetCSharpPrimitiveKeyword(m.ElementKind)}){self}");
             return;
         }
 
         if (GetPrimitiveByteSize(m.Kind) > 0)
         {
-            EmitWritePrimitive(sb, ind, m.Kind, $"this.{m.Name}");
+            EmitWritePrimitive(sb, ind, m.Kind, self);
             return;
         }
 
         switch (m.Kind)
         {
             case FieldKind.String:
-                sb.AppendLine($"{ind}if (string.IsNullOrEmpty(this.{m.Name})) {{ BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset, 2), 0); offset += 2; }}");
-                sb.AppendLine($"{ind}else {{ var __len_{idx} = Encoding.UTF8.GetByteCount(this.{m.Name}); if (__len_{idx} > ushort.MaxValue) __PixiuThrowLengthOverflow(\"{m.Name}\"); BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset, 2), (ushort)__len_{idx}); Encoding.UTF8.GetBytes(this.{m.Name}, destination.Slice(offset + 2, __len_{idx})); offset += 2 + __len_{idx}; }}");
+                sb.AppendLine($"{ind}if (string.IsNullOrEmpty({self})) {{ BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset, 2), 0); offset += 2; }}");
+                sb.AppendLine($"{ind}else {{ var __len_{idx} = Encoding.UTF8.GetByteCount({self}); if (__len_{idx} > ushort.MaxValue) __PixiuThrowLengthOverflow(\"{m.Name}\"); BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset, 2), (ushort)__len_{idx}); Encoding.UTF8.GetBytes({self}, destination.Slice(offset + 2, __len_{idx})); offset += 2 + __len_{idx}; }}");
                 break;
 
             case FieldKind.ByteArray:
-                sb.AppendLine($"{ind}if (this.{m.Name} is null || this.{m.Name}.Length == 0) {{ BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset, 2), 0); offset += 2; }}");
-                sb.AppendLine($"{ind}else {{ var __blen_{idx} = this.{m.Name}.Length; if (__blen_{idx} > ushort.MaxValue) __PixiuThrowLengthOverflow(\"{m.Name}\"); BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset, 2), (ushort)__blen_{idx}); this.{m.Name}.AsSpan().CopyTo(destination.Slice(offset + 2, __blen_{idx})); offset += 2 + __blen_{idx}; }}");
+                sb.AppendLine($"{ind}if ({self} is null || {self}.Length == 0) {{ BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset, 2), 0); offset += 2; }}");
+                sb.AppendLine($"{ind}else {{ var __blen_{idx} = {self}.Length; if (__blen_{idx} > ushort.MaxValue) __PixiuThrowLengthOverflow(\"{m.Name}\"); BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset, 2), (ushort)__blen_{idx}); {self}.AsSpan().CopyTo(destination.Slice(offset + 2, __blen_{idx})); offset += 2 + __blen_{idx}; }}");
                 break;
 
             case FieldKind.NestedBinary:
                 if (m.IsNullableRef)
                 {
-                    sb.AppendLine($"{ind}if (this.{m.Name} is null) {{ destination[offset++] = 0; }}");
-                    sb.AppendLine($"{ind}else {{ destination[offset++] = 1; this.{m.Name}.Encode(destination, ref offset, depth + 1); }}");
+                    sb.AppendLine($"{ind}if ({self} is null) {{ destination[offset++] = 0; }}");
+                    sb.AppendLine($"{ind}else {{ destination[offset++] = 1; {self}.Encode(destination, ref offset, depth + 1); }}");
                 }
                 else
                 {
-                    sb.AppendLine($"{ind}this.{m.Name}.Encode(destination, ref offset, depth + 1);");
+                    sb.AppendLine($"{ind}{self}.Encode(destination, ref offset, depth + 1);");
                 }
                 break;
 
@@ -806,12 +1183,12 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
             {
                 var countProp = m.Kind == FieldKind.Array ? "Length" : "Count";
                 var maxCount = m.MinElementWireBytes == 0 ? MaxZeroWireElementCollectionCount : ushort.MaxValue;
-                sb.AppendLine($"{ind}var __cnt_{idx} = this.{m.Name}?.{countProp} ?? 0;");
+                sb.AppendLine($"{ind}var __cnt_{idx} = {self}?.{countProp} ?? 0;");
                 sb.AppendLine($"{ind}if (__cnt_{idx} > {maxCount}) __PixiuThrowLengthOverflow(\"{m.Name}\");");
                 sb.AppendLine($"{ind}BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset, 2), (ushort)__cnt_{idx}); offset += 2;");
                 sb.AppendLine($"{ind}for (var __i = 0; __i < __cnt_{idx}; __i++)");
                 sb.AppendLine($"{ind}{{");
-                var itemExpr = $"this.{m.Name}![__i]";
+                var itemExpr = $"{self}![__i]";
                 if (m.ElementKind == FieldKind.Enum)
                     EmitWritePrimitive(sb, ind + "    ", m.EnumUnderlyingForElement, $"({GetCSharpPrimitiveKeyword(m.EnumUnderlyingForElement)}){itemExpr}");
                 else if (GetPrimitiveByteSize(m.ElementKind) > 0)
@@ -840,12 +1217,13 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
 
     private static void EmitReadMember(StringBuilder sb, string ind, MemberSpec m, int idx)
     {
+        var res = m.ResExpr;
         if (m.Kind == FieldKind.Enum)
         {
             var rawExpr = GetReadPrimitiveExpr(m.ElementKind);
             var size = GetPrimitiveByteSize(m.ElementKind);
             sb.AppendLine($"{ind}if (source.Length - offset < {size}) __PixiuThrowEof();");
-            sb.AppendLine($"{ind}__res.{m.Name} = ({m.TypeFullName})({rawExpr}); offset += {size};");
+            sb.AppendLine($"{ind}{res} = ({m.TypeFullName})({rawExpr}); offset += {size};");
             return;
         }
 
@@ -853,28 +1231,28 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
         if (fixedSize > 0)
         {
             sb.AppendLine($"{ind}if (source.Length - offset < {fixedSize}) __PixiuThrowEof();");
-            sb.AppendLine($"{ind}__res.{m.Name} = {GetReadPrimitiveExpr(m.Kind)}; offset += {fixedSize};");
+            sb.AppendLine($"{ind}{res} = {GetReadPrimitiveExpr(m.Kind)}; offset += {fixedSize};");
             return;
         }
 
         switch (m.Kind)
         {
             case FieldKind.String:
-                sb.AppendLine($"{ind}{{ if (source.Length - offset < 2) __PixiuThrowEof(); var __slen_{idx} = (int)BinaryPrimitives.ReadUInt16BigEndian(source.Slice(offset, 2)); offset += 2; if (source.Length - offset < __slen_{idx}) __PixiuThrowEof(); __res.{m.Name} = __slen_{idx} == 0 ? string.Empty : Encoding.UTF8.GetString(source.Slice(offset, __slen_{idx})); offset += __slen_{idx}; }}");
+                sb.AppendLine($"{ind}{{ if (source.Length - offset < 2) __PixiuThrowEof(); var __slen_{idx} = (int)BinaryPrimitives.ReadUInt16BigEndian(source.Slice(offset, 2)); offset += 2; if (source.Length - offset < __slen_{idx}) __PixiuThrowEof(); {res} = __slen_{idx} == 0 ? string.Empty : Encoding.UTF8.GetString(source.Slice(offset, __slen_{idx})); offset += __slen_{idx}; }}");
                 break;
 
             case FieldKind.ByteArray:
-                sb.AppendLine($"{ind}{{ if (source.Length - offset < 2) __PixiuThrowEof(); var __blen_{idx} = (int)BinaryPrimitives.ReadUInt16BigEndian(source.Slice(offset, 2)); offset += 2; if (source.Length - offset < __blen_{idx}) __PixiuThrowEof(); __res.{m.Name} = __blen_{idx} == 0 ? Array.Empty<byte>() : source.Slice(offset, __blen_{idx}).ToArray(); offset += __blen_{idx}; }}");
+                sb.AppendLine($"{ind}{{ if (source.Length - offset < 2) __PixiuThrowEof(); var __blen_{idx} = (int)BinaryPrimitives.ReadUInt16BigEndian(source.Slice(offset, 2)); offset += 2; if (source.Length - offset < __blen_{idx}) __PixiuThrowEof(); {res} = __blen_{idx} == 0 ? Array.Empty<byte>() : source.Slice(offset, __blen_{idx}).ToArray(); offset += __blen_{idx}; }}");
                 break;
 
             case FieldKind.NestedBinary:
                 if (m.IsNullableRef)
                 {
-                    sb.AppendLine($"{ind}{{ if (source.Length - offset < 1) __PixiuThrowEof(); var __has_{idx} = source[offset++]; __res.{m.Name} = __has_{idx} == 0 ? null! : {m.TypeFullName}.Decode(source, ref offset, depth + 1); }}");
+                    sb.AppendLine($"{ind}{{ if (source.Length - offset < 1) __PixiuThrowEof(); var __has_{idx} = source[offset++]; {res} = __has_{idx} == 0 ? null! : {m.TypeFullName}.Decode(source, ref offset, depth + 1); }}");
                 }
                 else
                 {
-                    sb.AppendLine($"{ind}__res.{m.Name} = {m.TypeFullName}.Decode(source, ref offset, depth + 1);");
+                    sb.AppendLine($"{ind}{res} = {m.TypeFullName}.Decode(source, ref offset, depth + 1);");
                 }
                 break;
 
@@ -888,7 +1266,7 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
                 // LOH 放大攻击预防御：在分配任何数组或 List 容量前校验剩余线格式字节是否足以承载 __cnt 个元素
                 if (m.MinElementWireBytes > 0)
                 {
-                    sb.AppendLine($"{ind}    if (source.Length - offset < __cnt * {m.MinElementWireBytes}) __PixiuThrowEof();");
+                    sb.AppendLine($"{ind}    if ((long)source.Length - offset < (long)__cnt * {m.MinElementWireBytes}L) __PixiuThrowEof();");
                 }
                 else
                 {
@@ -939,7 +1317,7 @@ public sealed class PixiuBinaryGenerator : IIncrementalGenerator
                     sb.AppendLine($"{ind}        __col.Add(__item);");
 
                 sb.AppendLine($"{ind}    }}");
-                sb.AppendLine($"{ind}    __res.{m.Name} = __col;");
+                sb.AppendLine($"{ind}    {res} = __col;");
                 sb.AppendLine($"{ind}}}");
                 break;
             }

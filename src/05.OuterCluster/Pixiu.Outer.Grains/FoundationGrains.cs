@@ -583,7 +583,7 @@ public sealed class ClusterDirectoryGrain : Grain, IClusterDirectoryGrain
 public sealed class SessionAnchorGrain(
     IOuterPacketHandlerRegistry registry,
     IOuterGatewayPushSink pushSink,
-    IOnlineRoleTracker? onlineTracker = null) : Grain, ISessionAnchorGrain
+    IOnlineRoleTracker? onlineTracker = null) : Grain, ISessionAnchorGrain, ISceneRouteVersionProbe
 {
     private SessionAnchorState _state = new(0, false, "", "", 0, "", 0, 0);
 
@@ -661,11 +661,19 @@ public sealed class SessionAnchorGrain(
     }
 
     /// <inheritdoc />
+    public ValueTask<int?> TryGetCurrentRouteVersionAsync(long roleId, CancellationToken ct = default) =>
+        ValueTask.FromResult<int?>(_state.RouteVersion);
+
+    /// <inheritdoc />
     public ValueTask<OuterPacketResponse> HandleOuterPacketAsync(OuterPacketEnvelope envelope)
     {
+        // 会话锚点的网关归属由 BindOnlineAsync 权威决定；旧网关的迟到上行包不得回滚该值。
+        var authoritativeGateway = string.IsNullOrEmpty(_state.GatewayNodeId)
+            ? envelope.GatewayNodeId
+            : _state.GatewayNodeId;
         _state = _state with
         {
-            GatewayNodeId = string.IsNullOrEmpty(envelope.GatewayNodeId) ? _state.GatewayNodeId : envelope.GatewayNodeId,
+            GatewayNodeId = authoritativeGateway,
             LastActiveUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
         };
 
@@ -745,7 +753,13 @@ public sealed class SettlementConsumerGrain(
                 }
                 else
                 {
+                    // 同场景事件必须保持 FIFO：失败事件之后的事件不得先提交，否则可能先发产出后补扣消耗。
                     failed.Add(evt.EventId);
+                    for (var j = i + 1; j < events.Count; j++)
+                    {
+                        failed.Add(events[j].EventId);
+                    }
+                    break;
                 }
             }
             catch

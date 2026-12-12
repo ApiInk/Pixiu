@@ -15,7 +15,7 @@
    - For public networks, use [`HmacTicketGatewayAuthenticator`](src/04.EdgeAndGateway/Pixiu.Gateway.Core/HmacTicketGatewayAuthenticator.cs) (constant-time `HMAC-SHA256` verification + 128-bit `Nonce` anti-replay cache) together with [`PixiuGameClient.AuthenticateWithTicketAsync`](src/01.Framework/Pixiu.Client/PixiuGameClient.cs) (`ECDH NIST P-256 + HKDF-SHA256`, zero plaintext symmetric keys or reconnect tokens transmitted on the wire).
 2. **Transport Confidentiality & Integrity**:
    - `LcgXorPacketCipher` is **lightweight stream obfuscation only — NOT cryptographic encryption**. Never rely on `LcgXorPacketCipher` for confidentiality or tamper resistance on untrusted public networks.
-   - Production deployments **must** enable either `ProtocolOptions.AeadCipher = AesGcmPacketCipher.Instance` (directional 256-bit `AES-GCM` with 16-byte authentication tag and `ReplayWindow64`) or `wss://` TLS 1.2/1.3.
+   - Production deployments **must** enable either `ProtocolOptions.AeadCipher = AesGcmPacketCipher.Instance` (directional 256-bit `AES-GCM` with 16-byte authentication tag, Bit-31 S→C push vs. client-RPC Nonce domain separation, unconditional `ReplayWindow64` anti-replay, automatic `HKDF-SHA256` transparent session Rekey via `RekeyNotify(1012)`/`RekeyAck(1013)`, and hard sequence wrap-around fence) or `wss://` TLS 1.2/1.3.
 3. **Internal Cluster Plane (`InternalRpc` & `MonitoringHttpServer`)**:
    - `InternalRpc` ports (`Gateway <-> Battle <-> Outer`) and `MonitoringHttpServer` (`AdminHttp` endpoints) are designed strictly for private VPC / loopback networks and **must never** be exposed directly to the public Internet. Always configure `AdminHttpBearerToken` when enabling administrative HTTP endpoints.
 

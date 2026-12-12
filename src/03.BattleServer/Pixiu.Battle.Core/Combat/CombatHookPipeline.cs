@@ -286,11 +286,11 @@ public struct BeforeDamageContext
     public int MinimumRemainingHp;
     /// <summary>是否暴击。</summary>
     public bool IsCrit;
-    /// <summary>是否被闪避。</summary>
+    /// <summary>是否被闪避（可由交易预置；全部 OnBeforeDamage 钩子执行完毕后仍为 <c>true</c> 则本次伤害为 0，必中类钩子可将其清除）。</summary>
     public bool IsDodged;
-    /// <summary>是否免疫。</summary>
+    /// <summary>是否免疫（可由交易预置或由 Invincible/Untargetable 标签推导；全部钩子执行完毕后仍为 <c>true</c> 则本次伤害为 0，真实伤害/破免疫钩子可将其清除）。</summary>
     public bool IsImmune;
-    /// <summary>设为 <c>true</c> 时取消本次伤害结算。</summary>
+    /// <summary>设为 <c>true</c> 时立即终止后续 OnBeforeDamage 钩子并取消本次伤害结算。</summary>
     public bool CancelDamage;
     /// <summary>伤害机制特性位掩码。</summary>
     public DamageFlags Flags;
@@ -842,19 +842,29 @@ public sealed class CombatHookPipeline
                 UserTag = tx.UserTag,
             };
 
+            // 结算语义（v1.3.2）：
+            // 1. 预置的 IsImmune/IsDodged（含 Invincible/Untargetable 标签推导）不会跳过 OnBeforeDamage 钩子链，
+            //    钩子仍会全部执行，以便真实伤害/破免疫/必中类钩子清除这些标记，或对闪避/免疫做出反应（如闪避后触发反击）；
+            // 2. 任一钩子设置 CancelDamage 会立即终止钩子链并取消本次伤害；
+            // 3. 钩子链执行完毕后，若仍为免疫或闪避，则本次伤害结算为 0（零钩子路径同样严格遵守该规则）。
             var hooks = _hooks;
             for (var i = 0; i < hooks.Length; i++)
             {
                 hooks[i].OnBeforeDamage(this, ref before);
-                if (before.CancelDamage || before.IsImmune || before.IsDodged)
+                if (before.CancelDamage)
                 {
-                    return new DamageTransactionResult
-                    {
-                        WasCanceledOrAvoided = true,
-                        TargetRemainingHp = curHp,
-                        IsCrit = before.IsCrit,
-                    };
+                    break;
                 }
+            }
+
+            if (before.CancelDamage || before.IsImmune || before.IsDodged)
+            {
+                return new DamageTransactionResult
+                {
+                    WasCanceledOrAvoided = true,
+                    TargetRemainingHp = curHp,
+                    IsCrit = before.IsCrit,
+                };
             }
 
             long scaled = ((long)before.BaseDamage + before.FlatModifier) * Math.Max(0, before.DamageMultiplierBp) / 10_000L;

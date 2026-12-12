@@ -199,6 +199,8 @@ public sealed class SceneSyncEngine
     private readonly Dictionary<long, ObserverBuffer> _observers = new(512);
     private readonly List<SyncFrame> _resyncScratch = new(128);
     private long _seqCounter;
+    private bool _hasPendingFrames;
+    private long _pendingAborts;
 
     // 运行期统计计数器
     private long _stateEmitted;
@@ -212,6 +214,15 @@ public sealed class SceneSyncEngine
 
     /// <summary>获取当前维护的活跃观察者下行缓冲区总数。</summary>
     public int ActiveObserverBuffers => _observers.Count;
+
+    /// <summary>
+    /// 指示自上次成功完成 <see cref="FlushAll"/> 以来是否可能存在待刷出的下行帧（O(1) 脱敏标记，可能偶有假阳性但绝不假阴性）。
+    /// </summary>
+    /// <remarks>供帧末兜底刷新快速判定“无事可做”，避免每帧重复遍历全部观察者缓冲区。</remarks>
+    public bool HasPendingFrames => _hasPendingFrames;
+
+    /// <summary>获取因刷出异常而被中止并降级为收敛重同步（Resync）的观察者缓冲区累计次数。</summary>
+    public long PendingAborts => Volatile.Read(ref _pendingAborts);
 
     /// <summary>
     /// 初始化场景三级同步引擎。
@@ -257,6 +268,7 @@ public sealed class SceneSyncEngine
     {
         var buf = GetOrCreateBuffer(observerRoleId);
         var seq = ++_seqCounter;
+        _hasPendingFrames = true;
 
         if (isDestroy)
         {
@@ -310,6 +322,7 @@ public sealed class SceneSyncEngine
             return;
         }
 
+        _hasPendingFrames = true;
         var seq = ++_seqCounter;
         var key = new SnapshotMergeKey(entityKey.Kind, entityKey.Id, domain);
         _snapEnqueued++;
@@ -351,6 +364,7 @@ public sealed class SceneSyncEngine
             return;
         }
 
+        _hasPendingFrames = true;
         buf.Transients.Enqueue(new SyncFrame(protoId, messageId, payload));
     }
 
@@ -494,6 +508,49 @@ public sealed class SceneSyncEngine
                 _transientEmitted++;
             }
         }
+
+        // 仅在全部观察者均成功排空后才清除待刷标记；中途抛异常时保持为 true，交由调用方调用 AbortPendingAndScheduleResync 自愈
+        _hasPendingFrames = false;
+    }
+
+    /// <summary>
+    /// 中止全部观察者尚未刷出的增量下行帧，并将这些观察者降级为幂等收敛式全量重同步（Resync）。
+    /// </summary>
+    /// <returns>本次被中止并标记为待重同步的观察者数量。</returns>
+    /// <remarks>
+    /// 当本帧 <see cref="FlushAll"/> 或下行派发中途抛出异常时调用：已入队帧引用的 <c>TickPayloadArena</c> 切片即将在帧末被重置覆写，
+    /// 必须丢弃而不能跨帧保留；为了不静默丢失 Tier-1 状态，受影响观察者将在下一次刷出时从当前世界状态重建全量 Upsert。
+    /// </remarks>
+    public int AbortPendingAndScheduleResync()
+    {
+        var affected = 0;
+        foreach (var kv in _observers)
+        {
+            var buf = kv.Value;
+            // 已处于待 Resync 状态的缓冲区在溢出时已清空且之后不再接收增量帧，不持有任何 Arena 切片，无需重复处理
+            if (buf.NeedsResync || !buf.HasPending)
+            {
+                continue;
+            }
+
+            buf.StateQueue.Clear();
+            buf.StateBufferedBytes = 0;
+            buf.Snapshots.Clear();
+            buf.LatestDestroySeq.Clear();
+            buf.Transients.Clear();
+            buf.NeedsResync = true;
+            buf.ResyncSeq = ++_seqCounter;
+            _resyncsTriggered++;
+            affected++;
+        }
+
+        if (affected > 0)
+        {
+            _hasPendingFrames = true;
+            Interlocked.Add(ref _pendingAborts, affected);
+        }
+
+        return affected;
     }
 
     private void FlushResync(long observerId, ObserverBuffer buf, ISyncFlushTarget target)

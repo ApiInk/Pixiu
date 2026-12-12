@@ -235,7 +235,7 @@ public sealed class FastLruCache<TKey, TValue> where TKey : notnull
         _comparer = comparer ?? EqualityComparer<TKey>.Default;
         _tickProvider = tickProvider ?? Stopwatch.GetTimestamp;
         _defaultTtlTicks = defaultTtl is { Ticks: > 0 } ttl
-            ? (long)(ttl.TotalSeconds * Stopwatch.Frequency)
+            ? ToTtlTicks(ttl)
             : 0;
 
         var stripes = Math.Clamp(stripeCount, 1, Math.Min(64, totalCapacity));
@@ -259,10 +259,26 @@ public sealed class FastLruCache<TKey, TValue> where TKey : notnull
     public void Set(TKey key, TValue value, TimeSpan? ttl = null)
     {
         var ttlTicks = ttl is { Ticks: > 0 } custom
-            ? (long)(custom.TotalSeconds * Stopwatch.Frequency)
+            ? ToTtlTicks(custom)
             : _defaultTtlTicks;
-        var expireAt = ttlTicks > 0 ? _tickProvider() + ttlTicks : 0;
+        var nowTicks = _tickProvider();
+        var expireAt = ttlTicks > 0
+            ? (nowTicks > long.MaxValue - ttlTicks ? long.MaxValue : nowTicks + ttlTicks)
+            : 0;
         GetStripe(key).Set(key, value, expireAt, ref _evictions);
+    }
+
+    private static long ToTtlTicks(TimeSpan ttl)
+    {
+        if (ttl <= TimeSpan.Zero) return 0;
+        var seconds = ttl.TotalSeconds;
+        if (seconds >= (long.MaxValue / (double)Stopwatch.Frequency) / 2)
+        {
+            return long.MaxValue / 4;
+        }
+
+        var ticks = (long)(seconds * Stopwatch.Frequency);
+        return ticks > 0 ? ticks : 1;
     }
 
     /// <summary>主动使指定缓存键失效。</summary>

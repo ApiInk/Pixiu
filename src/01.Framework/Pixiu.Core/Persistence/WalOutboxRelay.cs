@@ -132,6 +132,8 @@ public sealed class WalOutboxRelay : IAsyncDisposable
 
     private long _totalRecovered;
     private int _recoveredCorruptedTailRecords;
+    private int _recoveredMidFileCorruptedRecords;
+    private long _pumpIterations;
     private long _totalBatchesAttempted;
     private long _totalEventsCommitted;
     private long _totalFailures;
@@ -155,6 +157,14 @@ public sealed class WalOutboxRelay : IAsyncDisposable
 
     /// <summary>启动恢复阶段从本地 WAL 安全截断的尾部损坏记录数。</summary>
     public int RecoveredCorruptedTailRecords => Volatile.Read(ref _recoveredCorruptedTailRecords);
+
+    /// <summary>
+    /// 启动恢复阶段在 WAL 文件中部检测到并跳过（未截断）的损坏记录数；大于 0 表示存储介质或文件曾遭破坏，需运维排查（见 <see cref="IWalOutbox.MidFileCorruptedRecordsSkipped"/>）。
+    /// </summary>
+    public int RecoveredMidFileCorruptedRecords => Volatile.Read(ref _recoveredMidFileCorruptedRecords);
+
+    /// <summary>后台投递泵主循环累计迭代次数（仅供测试观测是否存在空转热循环）。</summary>
+    internal long PumpIterations => Volatile.Read(ref _pumpIterations);
 
     /// <summary>累计发起的批次投递次数。</summary>
     public long TotalBatchesAttempted => Volatile.Read(ref _totalBatchesAttempted);
@@ -223,8 +233,10 @@ public sealed class WalOutboxRelay : IAsyncDisposable
             }
 
             var recovered = _wal.RecoverUncommitted(out var corruptedTail);
+            var midFileCorrupted = _wal.MidFileCorruptedRecordsSkipped;
             Volatile.Write(ref _totalRecovered, recovered.Count);
             Volatile.Write(ref _recoveredCorruptedTailRecords, corruptedTail);
+            Volatile.Write(ref _recoveredMidFileCorruptedRecords, midFileCorrupted);
 
             var added = 0;
             for (var i = 0; i < recovered.Count; i++)
@@ -240,6 +252,13 @@ public sealed class WalOutboxRelay : IAsyncDisposable
                 _logger.LogWarning(
                     "[WalOutboxRelay] Truncated {CorruptedTail} corrupted tail record(s) and recovered {Recovered} uncommitted WAL event(s).",
                     corruptedTail, recovered.Count);
+            }
+
+            if (midFileCorrupted > 0)
+            {
+                _logger.LogError(
+                    "[WalOutboxRelay] Detected {MidFileCorrupted} corrupted record slot(s) in the middle of the WAL; they were skipped (NOT truncated), valid records after them were preserved and {Recovered} uncommitted WAL event(s) were recovered. Inspect the storage medium.",
+                    midFileCorrupted, recovered.Count);
             }
 
             _started = true;
@@ -442,15 +461,23 @@ public sealed class WalOutboxRelay : IAsyncDisposable
         var batch = new List<WalOutboxRecord>(_maxBatchSize);
         var failedRetryBuffer = new List<WalOutboxRecord>(_maxBatchSize);
         var committedSet = new HashSet<long>();
+        // 已成功写入本地 WAL 提交检查点（MarkCommitted 未抛异常）的在途批次事件 ID
+        var walCommittedSet = new HashSet<long>();
+
+        // 在途批次追踪：自 TryDequeueSceneBatch 出队起至 CommitBatchOutcomeLocked / RequeueBatchFront 落定为止
+        var batchInFlight = false;
+        long sceneId = 0;
 
         double tokens = _burstCapacity;
         var lastTicks = Stopwatch.GetTimestamp();
 
         while (!ct.IsCancellationRequested)
         {
+            Interlocked.Increment(ref _pumpIterations);
             try
             {
-                if (!HasPendingWork())
+                // 以真实场景队列状态（而非 _pendingIds）判定是否有可出队工作，避免在途/异常残留 ID 导致无 await 热自旋
+                if (GetHeadScenePendingCount() == 0)
                 {
                     await _signal.WaitAsync(ct).ConfigureAwait(false);
                     continue;
@@ -480,10 +507,17 @@ public sealed class WalOutboxRelay : IAsyncDisposable
                     allowedCount = Math.Min(_maxBatchSize, Math.Max(1, (int)Math.Floor(tokens)));
                 }
 
-                if (!TryDequeueSceneBatch(allowedCount, out var sceneId, batch))
+                if (!TryDequeueSceneBatch(allowedCount, out sceneId, batch))
                 {
+                    // 防御性让渡：队列状态瞬时不一致时等待新信号或短暂超时，绝不无 await 空转
+                    _ = await _signal.WaitAsync(50, ct).ConfigureAwait(false);
                     continue;
                 }
+
+                batchInFlight = true;
+                committedSet.Clear();
+                failedRetryBuffer.Clear();
+                walCommittedSet.Clear();
 
                 if (_maxEventsPerSecond > 0)
                 {
@@ -491,8 +525,6 @@ public sealed class WalOutboxRelay : IAsyncDisposable
                 }
 
                 Interlocked.Increment(ref _totalBatchesAttempted);
-                committedSet.Clear();
-                failedRetryBuffer.Clear();
 
                 if (_groupCommitFsync)
                 {
@@ -508,11 +540,13 @@ public sealed class WalOutboxRelay : IAsyncDisposable
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     RequeueBatchFront(sceneId, batch);
+                    batchInFlight = false;
                     break;
                 }
                 catch (Exception ex)
                 {
                     RequeueBatchFront(sceneId, batch);
+                    batchInFlight = false;
                     var failCount = Interlocked.Increment(ref _consecutiveFailures);
                     Interlocked.Increment(ref _totalFailures);
                     Volatile.Write(ref _lastError, ex.Message);
@@ -544,6 +578,7 @@ public sealed class WalOutboxRelay : IAsyncDisposable
                     if (committedSet.Contains(rec.EventId))
                     {
                         _wal.MarkCommitted(rec.EventId);
+                        walCommittedSet.Add(rec.EventId);
                         Interlocked.Increment(ref _totalEventsCommitted);
                     }
                     else
@@ -557,7 +592,8 @@ public sealed class WalOutboxRelay : IAsyncDisposable
                     _wal.Flush(flushToDisk: true);
                 }
 
-                CommitBatchOutcomeLocked(sceneId, committedSet, failedRetryBuffer);
+                CommitBatchOutcomeLocked(sceneId, walCommittedSet, failedRetryBuffer);
+                batchInFlight = false;
 
                 if (failedRetryBuffer.Count == 0)
                 {
@@ -576,17 +612,66 @@ public sealed class WalOutboxRelay : IAsyncDisposable
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
+                if (batchInFlight)
+                {
+                    FinalizeInFlightBatchAfterFault(sceneId, batch, walCommittedSet, failedRetryBuffer);
+                    batchInFlight = false;
+                }
                 break;
+            }
+            catch (Exception ex)
+            {
+                // 磁盘满、fsync 失败、自动压缩失败或未恢复撕裂尾等本地 WAL 异常隔离：
+                // 先核销已写入提交检查点的事件，再将在途批次剩余未提交记录按原顺序退回队首，随后指数退避重试，绝不静默丢批或杀死投递泵
+                var requeued = 0;
+                var finalized = 0;
+                if (batchInFlight)
+                {
+                    finalized = walCommittedSet.Count;
+                    requeued = FinalizeInFlightBatchAfterFault(sceneId, batch, walCommittedSet, failedRetryBuffer);
+                    batchInFlight = false;
+                }
+
+                var failCount = Interlocked.Increment(ref _consecutiveFailures);
+                Interlocked.Increment(ref _totalFailures);
+                Volatile.Write(ref _lastError, $"{ex.GetType().Name}: {ex.Message}");
+                _logger.LogError(
+                    ex,
+                    "[WalOutboxRelay] Local WAL operation failed for scene {SceneId} (finalized={Finalized}, requeued={Requeued}, consecutiveFailures={FailCount}); backing off before retry.",
+                    sceneId, finalized, requeued, failCount);
+                try
+                {
+                    await Task.Delay(ComputeBackoffMs(failCount), ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
             }
         }
     }
 
-    private bool HasPendingWork()
+    /// <summary>
+    /// 本地 WAL 操作异常后落定在途批次：已写入提交检查点的事件立即核销，其余记录按原始顺序退回场景队首等待重试。
+    /// </summary>
+    /// <returns>退回队首的未提交记录条数。</returns>
+    private int FinalizeInFlightBatchAfterFault(
+        long sceneId,
+        List<WalOutboxRecord> batch,
+        HashSet<long> walCommittedSet,
+        List<WalOutboxRecord> retryBuffer)
     {
-        lock (_queueLock)
+        retryBuffer.Clear();
+        for (var i = 0; i < batch.Count; i++)
         {
-            return _pendingIds.Count > 0;
+            if (!walCommittedSet.Contains(batch[i].EventId))
+            {
+                retryBuffer.Add(batch[i]);
+            }
         }
+
+        CommitBatchOutcomeLocked(sceneId, walCommittedSet, retryBuffer);
+        return retryBuffer.Count;
     }
 
     private int GetHeadScenePendingCount()

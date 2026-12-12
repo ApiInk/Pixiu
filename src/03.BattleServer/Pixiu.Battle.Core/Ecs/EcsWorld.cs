@@ -296,14 +296,89 @@ public interface ISceneSystem
 }
 
 /// <summary>
+/// 单个场景系统在逻辑帧内抛出未处理异常时的故障通知数据。
+/// </summary>
+/// <param name="SystemName">故障系统的可读名称（<see cref="ISceneSystem.Name"/>）。</param>
+/// <param name="SystemIndex">故障系统在管线中的注册顺序下标。</param>
+/// <param name="Exception">系统抛出的原始异常。</param>
+/// <param name="TickNumber">发生故障的逻辑帧序号。</param>
+/// <param name="ConsecutiveFailures">该系统截至本次的连续失败帧数（任一帧成功执行即归零）。</param>
+/// <param name="SystemDisabled">本次故障是否触发熔断而导致该系统被自动禁用。</param>
+public readonly record struct SceneSystemFault(
+    string SystemName,
+    int SystemIndex,
+    Exception Exception,
+    long TickNumber,
+    int ConsecutiveFailures,
+    bool SystemDisabled);
+
+/// <summary>
+/// 单个场景系统的累计健康度统计快照。
+/// </summary>
+/// <param name="SystemName">系统可读名称。</param>
+/// <param name="TotalFaults">累计抛出未处理异常的帧数。</param>
+/// <param name="ConsecutiveFailures">当前连续失败帧数。</param>
+/// <param name="IsDisabled">是否已被熔断器自动禁用。</param>
+public readonly record struct SceneSystemHealth(
+    string SystemName,
+    long TotalFaults,
+    int ConsecutiveFailures,
+    bool IsDisabled);
+
+/// <summary>
 /// 场景实例的有序确定性系统执行管线，按添加顺序依次驱动各 <see cref="ISceneSystem"/>。
 /// </summary>
+/// <remarks>
+/// 每个系统独立隔离执行：单个系统抛出的异常（<see cref="OutOfMemoryException"/> 除外）会被捕获、计数并通过
+/// <see cref="SystemFaulted"/> 事件上报，绝不会跳过同帧排在其后的其余系统。可选的连续失败熔断器
+/// （<see cref="MaxConsecutiveFailures"/>，默认 0 = 关闭）会在某系统连续 N 帧失败后自动禁用该系统，
+/// 之后可通过 <see cref="ResetSystemHealth"/> 手动恢复。
+/// </remarks>
 public sealed class SceneSystemPipeline
 {
+    private sealed class SystemSlot(ISceneSystem system)
+    {
+        public readonly ISceneSystem System = system;
+        public long TotalFaults;
+        public int ConsecutiveFailures;
+        public volatile bool Disabled;
+        public long DisabledAtMs;
+    }
+
     private readonly List<ISceneSystem> _systems = new(16);
+    private readonly List<SystemSlot> _slots = new(16);
+    private long _totalSystemFaults;
+    private int _disabledSystemCount;
+    private long _faultCallbackErrors;
 
     /// <summary>获取当前管线中已注册系统的只读有序列表。</summary>
     public IReadOnlyList<ISceneSystem> Systems => _systems;
+
+    /// <summary>
+    /// 获取或设置单系统连续失败熔断阈值：某系统连续失败达到该帧数后将被自动禁用（默认 <c>0</c> 表示关闭熔断，系统永远继续执行）。
+    /// </summary>
+    public int MaxConsecutiveFailures { get; set; }
+
+    /// <summary>
+    /// 熔断系统在经过该毫秒数后自动解除禁用并重试（默认 5000ms；设为 0 表示仅允许 <see cref="ResetSystemHealth"/> 显式恢复）。
+    /// 避免承担结算/投递职责的系统因瞬时故障被永久禁用后静默吞掉后续事件。
+    /// </summary>
+    public long AutoRecoveryAfterMs { get; set; } = 5_000;
+
+    /// <summary>获取全部系统累计抛出并被隔离的未处理异常总次数。</summary>
+    public long TotalSystemFaults => Volatile.Read(ref _totalSystemFaults);
+
+    /// <summary>获取当前已被熔断器禁用的系统数量。</summary>
+    public int DisabledSystemCount => Volatile.Read(ref _disabledSystemCount);
+
+    /// <summary>获取 <see cref="SystemFaulted"/> 订阅者自身抛出并被忽略的异常累计次数。</summary>
+    public long FaultCallbackErrors => Volatile.Read(ref _faultCallbackErrors);
+
+    /// <summary>
+    /// 当某个系统在逻辑帧内抛出未处理异常（已被隔离）时同步触发，携带系统名、异常与连续失败计数。
+    /// </summary>
+    /// <remarks>事件在场景单线程 Tick 内同步触发；订阅者自身抛出的异常会被忽略并计入 <see cref="FaultCallbackErrors"/>。</remarks>
+    public event Action<SceneSystemFault>? SystemFaulted;
 
     /// <summary>
     /// 向管线末尾追加一个逻辑系统，支持链式调用编排。
@@ -312,19 +387,138 @@ public sealed class SceneSystemPipeline
     /// <returns>当前管线实例自身。</returns>
     public SceneSystemPipeline Add(ISceneSystem system)
     {
+        ArgumentNullException.ThrowIfNull(system);
         _systems.Add(system);
+        _slots.Add(new SystemSlot(system));
         return this;
     }
 
     /// <summary>
-    /// 按注册顺序执行管线中的所有系统以完成一帧仿真。
+    /// 按注册顺序执行管线中的所有系统以完成一帧仿真；每个系统独立隔离异常，已被熔断禁用的系统会被跳过。
     /// </summary>
     /// <param name="ctx">当前逻辑帧执行上下文。</param>
     public void ExecuteTick(SceneTickContext ctx)
     {
-        for (var i = 0; i < _systems.Count; i++)
+        for (var i = 0; i < _slots.Count; i++)
         {
-            _systems[i].OnTick(ctx);
+            var slot = _slots[i];
+            if (slot.Disabled)
+            {
+                if (AutoRecoveryAfterMs <= 0 || ctx.NowMs - slot.DisabledAtMs < AutoRecoveryAfterMs) continue;
+                slot.Disabled = false;
+                slot.ConsecutiveFailures = 0;
+                Interlocked.Decrement(ref _disabledSystemCount);
+            }
+
+            try
+            {
+                slot.System.OnTick(ctx);
+                slot.ConsecutiveFailures = 0;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                OnSystemFault(i, slot, ex, ctx.TickNumber, ctx.NowMs);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 清零指定系统的连续失败计数并解除熔断禁用状态。
+    /// </summary>
+    /// <param name="system">目标系统实例。</param>
+    /// <returns>若该系统已注册在本管线中则返回 <c>true</c>。</returns>
+    public bool ResetSystemHealth(ISceneSystem system)
+    {
+        for (var i = 0; i < _slots.Count; i++)
+        {
+            var slot = _slots[i];
+            if (!ReferenceEquals(slot.System, system)) continue;
+
+            slot.ConsecutiveFailures = 0;
+            if (slot.Disabled)
+            {
+                slot.Disabled = false;
+                Interlocked.Decrement(ref _disabledSystemCount);
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 查询指定系统当前是否已被熔断器禁用。
+    /// </summary>
+    /// <param name="system">目标系统实例。</param>
+    /// <returns>已注册且处于禁用状态时返回 <c>true</c>。</returns>
+    public bool IsSystemDisabled(ISceneSystem system)
+    {
+        for (var i = 0; i < _slots.Count; i++)
+        {
+            if (ReferenceEquals(_slots[i].System, system)) return _slots[i].Disabled;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 按注册顺序采集全部系统的健康度统计快照（会分配新数组，适合监控低频调用）。
+    /// </summary>
+    /// <returns>与 <see cref="Systems"/> 一一对应的健康度快照数组。</returns>
+    public SceneSystemHealth[] GetSystemHealth()
+    {
+        var count = _slots.Count;
+        var result = new SceneSystemHealth[count];
+        for (var i = 0; i < count; i++)
+        {
+            var slot = _slots[i];
+            result[i] = new SceneSystemHealth(
+                slot.System.Name,
+                Interlocked.Read(ref slot.TotalFaults),
+                Volatile.Read(ref slot.ConsecutiveFailures),
+                slot.Disabled);
+        }
+
+        return result;
+    }
+
+    private void OnSystemFault(int index, SystemSlot slot, Exception ex, long tickNumber, long nowMs)
+    {
+        Interlocked.Increment(ref slot.TotalFaults);
+        Interlocked.Increment(ref _totalSystemFaults);
+        var consecutive = ++slot.ConsecutiveFailures;
+
+        var threshold = MaxConsecutiveFailures;
+        var disabledNow = false;
+        if (threshold > 0 && consecutive >= threshold && !slot.Disabled)
+        {
+            slot.Disabled = true;
+            slot.DisabledAtMs = nowMs;
+            disabledNow = true;
+            Interlocked.Increment(ref _disabledSystemCount);
+        }
+
+        var handler = SystemFaulted;
+        if (handler is null) return;
+
+        string name;
+        try
+        {
+            name = slot.System.Name;
+        }
+        catch (Exception nameEx) when (nameEx is not OutOfMemoryException)
+        {
+            name = "#" + index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        try
+        {
+            handler(new SceneSystemFault(name, index, ex, tickNumber, consecutive, disabledNow));
+        }
+        catch (Exception callbackEx) when (callbackEx is not OutOfMemoryException)
+        {
+            Interlocked.Increment(ref _faultCallbackErrors);
         }
     }
 }

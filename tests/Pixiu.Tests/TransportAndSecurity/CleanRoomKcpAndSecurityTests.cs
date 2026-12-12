@@ -374,6 +374,297 @@ public sealed class CleanRoomKcpAndSecurityTests
         Assert.Equal(32, boundClient.SessionKey.Length);
     }
 
+    [Fact]
+    public async Task Aead_MsbDomainSeparation_AndForcedAntiReplay_BlockZeroReplayAndForgedServerPushSeq()
+    {
+        var hmacSecret = new byte[32];
+        RandomNumberGenerator.Fill(hmacSecret);
+        long clockMs = 1_760_000_000_000L;
+        var authenticator = new HmacTicketGatewayAuthenticator(
+            hmacSecret,
+            new HmacTicketAuthenticatorOptions { RequireEcdhKeyExchange = true },
+            clockMsProvider: () => clockMs);
+
+        var protoOpts = new ProtocolOptions
+        {
+            ValidateCrc32 = true,
+            Cipher = NoOpPacketCipher.Instance,
+            AeadCipher = AesGcmPacketCipher.Instance,
+        };
+
+        var gwOpts = new GatewayOptions
+        {
+            GatewayId = "gw-aead-domain",
+            AllowInsecureDevAuth = false,
+            EnableAntiReplay = false, // 即使显式关闭全局防重放，AEAD 模式下也必须无条件强制开启防重放与域隔离
+            Protocol = protoOpts,
+        };
+        gwOpts.Transport.Listeners.Add(new ListenEndpointOptions { Ip = "127.0.0.1", Port = 0, Protocol = TransportProtocol.Tcp });
+
+        var echoForwarder = new SecureEchoForwarder();
+        await using var gw = new GatewayServer(gwOpts, authenticator: authenticator, outerForwarder: echoForwarder);
+        gw.Start();
+        var gwEp = gw.GetBoundEndPoint(TransportProtocol.Tcp)!;
+
+        // 1. 通过正常 PixiuGameClient 验证：客户端 RPC 回包 msgId < 0x8000_0000，而服务端主动推送必带 Bit 31 (0x8000_0000)
+        ClientOptionsFactory(out var clientOpts);
+        await using var client = new PixiuGameClient(clientOpts);
+        await client.ConnectTcpAsync("127.0.0.1", gwEp.Port);
+        var ticket1 = PixiuSecurityPrimitives.IssueSignedTicket(hmacSecret, new PixiuAuthTicket(1001, 2001, clockMs, clockMs + 60_000));
+        var auth1 = await client.AuthenticateWithTicketAsync(ticket1, enableEcdhKeyExchange: true);
+        Assert.True(auth1.Success);
+
+        var rpcReply = await client.RequestRawAsync(10500, "rpc-hello"u8.ToArray(), expectedReplyProtoId: 10501);
+        Assert.True(rpcReply.MessageId is > 0 and < GatewaySession.ServerPushSequenceFlag);
+
+        Assert.True(gw.Sessions.TryGetByRoleId(2001, out var serverSession));
+        await serverSession!.SendPacketAsync(10501, 0u, "server-push"u8.ToArray());
+        var pushFrame = await client.InboundPackets.ReadAsync();
+        Assert.Equal(10501, pushFrame.ProtoId);
+        Assert.True((pushFrame.MessageId & GatewaySession.ServerPushSequenceFlag) != 0,
+            $"Server-initiated push must carry Bit 31 domain flag, got 0x{pushFrame.MessageId:X8}");
+        Assert.Equal("server-push"u8.ToArray(), pushFrame.Payload);
+
+        // 2. 原始 TCP 攻击测试：构造有效 AES-GCM 密文，但分别使用 msgId=0、重复 msgId=42、侵占服务端推送高位域 msgId=0x8000_0001
+        // 确认即使 EnableAntiReplay=false，三条恶意帧也全部被 AEAD 强制规则拦截！
+        using var rawTcp = new TcpClient { NoDelay = true };
+        await rawTcp.ConnectAsync("127.0.0.1", gwEp.Port);
+        await using var rawStream = rawTcp.GetStream();
+
+        using var rawEcdh = PixiuSecurityPrimitives.CreateEphemeralP256(out var rawClientPub64);
+        var ticket2 = PixiuSecurityPrimitives.IssueSignedTicket(hmacSecret, new PixiuAuthTicket(1002, 2002, clockMs, clockMs + 60_000));
+        var authBody = PixiuSecurityPrimitives.AttachEphemeralEcdhPublicKey(ticket2, rawClientPub64);
+
+        var authFrameLen = protoOpts.FrameCodec.EncodeSinglePooled(GatewayProtoIds.AuthReq, 1u, authBody, 0u, protoOpts, out var rentedAuth);
+        await rawStream.WriteAsync(rentedAuth.AsMemory(0, authFrameLen));
+        System.Buffers.ArrayPool<byte>.Shared.Return(rentedAuth);
+
+        // 等待服务端绑定 roleId=2002 并拿到派生出的会话密钥和种子
+        GatewaySession? rawServerSession = null;
+        for (var i = 0; i < 200; i++)
+        {
+            if (gw.Sessions.TryGetByRoleId(2002, out rawServerSession) && rawServerSession is { IsAuthenticated: true }) break;
+            await Task.Delay(10);
+        }
+        Assert.NotNull(rawServerSession);
+        var key2 = rawServerSession!.SessionKeyBytes;
+        var seed2 = rawServerSession.CryptoSeed;
+
+        async Task SendRawEncryptedAsync(ushort protoId, uint msgId, byte[] body)
+        {
+            var len = protoOpts.FrameCodec.EncodeSinglePooled(protoId, msgId, body, seed2, protoOpts, out var buf, key2);
+            try
+            {
+                await rawStream.WriteAsync(buf.AsMemory(0, len));
+                await rawStream.FlushAsync();
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(buf);
+            }
+        }
+
+        // 先发一个合法 msgId=42（应放行）
+        await SendRawEncryptedAsync(10500, 42u, [1, 2, 3]);
+        // 再发：msgId=0（应丢弃）、重复 msgId=42（应丢弃）、高位伪造 msgId=0x8000_0001（应丢弃）
+        await SendRawEncryptedAsync(10500, 0u, [4, 5, 6]);
+        await SendRawEncryptedAsync(10500, 42u, [7, 8, 9]);
+        await SendRawEncryptedAsync(10500, GatewaySession.ServerPushSequenceFlag | 1u, [10, 11, 12]);
+
+        for (var i = 0; i < 200 && gw.Metrics.ReplayDropped < 3; i++)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.Equal(3L, gw.Metrics.ReplayDropped);
+    }
+
+    [Fact]
+    public async Task Aead_AutomaticTransparentRekey_MultiEpoch_ZeroDroppedPackets_AndKeyChangesEachEpoch()
+    {
+        var hmacSecret = new byte[32];
+        RandomNumberGenerator.Fill(hmacSecret);
+        long clockMs = 1_760_000_000_000L;
+        var authenticator = new HmacTicketGatewayAuthenticator(
+            hmacSecret,
+            new HmacTicketAuthenticatorOptions { RequireEcdhKeyExchange = true },
+            clockMsProvider: () => clockMs);
+
+        var gwOpts = new GatewayOptions
+        {
+            GatewayId = "gw-aead-rekey",
+            AllowInsecureDevAuth = false,
+            AeadRekeyThreshold = 8u,      // 压低软阈值以在单测中高频触发多代际自动轮换
+            AeadHardSequenceLimit = 64u,
+            Protocol = new ProtocolOptions
+            {
+                ValidateCrc32 = true,
+                Cipher = NoOpPacketCipher.Instance,
+                AeadCipher = AesGcmPacketCipher.Instance,
+            },
+        };
+        gwOpts.Transport.Listeners.Add(new ListenEndpointOptions { Ip = "127.0.0.1", Port = 0, Protocol = TransportProtocol.Tcp });
+
+        var echoForwarder = new SecureEchoForwarder();
+        await using var gw = new GatewayServer(gwOpts, authenticator: authenticator, outerForwarder: echoForwarder);
+        gw.Start();
+        var gwEp = gw.GetBoundEndPoint(TransportProtocol.Tcp)!;
+
+        ClientOptionsFactory(out var clientOpts);
+        await using var client = new PixiuGameClient(clientOpts);
+        var observedEpochs = new ConcurrentQueue<uint>();
+        client.SessionRekeyed += epoch => observedEpochs.Enqueue(epoch);
+
+        await client.ConnectTcpAsync("127.0.0.1", gwEp.Port);
+        var ticket = PixiuSecurityPrimitives.IssueSignedTicket(hmacSecret, new PixiuAuthTicket(3001, 4001, clockMs, clockMs + 60_000));
+        var auth = await client.AuthenticateWithTicketAsync(ticket, enableEcdhKeyExchange: true);
+        Assert.True(auth.Success);
+        Assert.Equal(1u, client.KeyEpoch);
+
+        Assert.True(gw.Sessions.TryGetByRoleId(4001, out var serverSession));
+        var initialKey = serverSession!.SessionKeyBytes.ToArray();
+        var distinctKeys = new HashSet<string> { Convert.ToHexString(initialKey) };
+
+        // 连续执行 40 次 RPC 往返 + 40 次服务端主动推送，跨越至少 4 个密钥代际（Epoch 1 -> 2 -> 3 -> 4+）
+        for (var i = 0; i < 40; i++)
+        {
+            var payload = new byte[12];
+            BinaryPrimitives.WriteInt32BigEndian(payload.AsSpan(0, 4), i);
+            BinaryPrimitives.WriteInt64BigEndian(payload.AsSpan(4, 8), 0x1122334455667788L ^ i);
+
+            var reply = await client.RequestRawAsync(10500, payload, expectedReplyProtoId: 10501);
+            Assert.Equal(10501, reply.ProtoId);
+            Assert.Equal(payload, reply.Payload);
+
+            var pushPayload = new byte[8];
+            BinaryPrimitives.WriteInt32BigEndian(pushPayload.AsSpan(0, 4), 10_000 + i);
+            BinaryPrimitives.WriteInt32BigEndian(pushPayload.AsSpan(4, 4), ~i);
+            await serverSession.SendPacketAsync(10502, 0u, pushPayload);
+
+            using var pushCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var push = await client.InboundPackets.ReadAsync(pushCts.Token);
+            Assert.Equal(10502, push.ProtoId);
+            Assert.True((push.MessageId & GatewaySession.ServerPushSequenceFlag) != 0);
+            Assert.Equal(pushPayload, push.Payload);
+
+            distinctKeys.Add(Convert.ToHexString(serverSession.SessionKeyBytes));
+        }
+
+        Assert.True(client.KeyEpoch >= 4u, $"Expected >= 4 key epochs across 80 frames, got {client.KeyEpoch}");
+        Assert.Equal(client.KeyEpoch, serverSession.KeyEpoch);
+        Assert.True(gw.Metrics.SessionRekeys >= 3L, $"Expected >= 3 server rekeys, got {gw.Metrics.SessionRekeys}");
+        Assert.True(distinctKeys.Count >= 4, $"Expected >= 4 distinct 256-bit keys, got {distinctKeys.Count}");
+        Assert.Equal(0L, gw.Metrics.ReplayDropped);
+        Assert.Equal(0L, gw.Metrics.SequenceFenceCloses);
+
+        var epochList = observedEpochs.ToArray();
+        Assert.True(epochList.Length >= 3);
+        for (var idx = 1; idx < epochList.Length; idx++)
+        {
+            Assert.True(epochList[idx] > epochList[idx - 1], "Rekey epochs must strictly increase.");
+        }
+    }
+
+    [Fact]
+    public async Task Aead_HardSequenceWrapAroundFence_ClosesSessionAndThrowsInsteadOfWrappingNonce()
+    {
+        var protoOpts = new ProtocolOptions
+        {
+            ValidateCrc32 = true,
+            Cipher = NoOpPacketCipher.Instance,
+            AeadCipher = AesGcmPacketCipher.Instance,
+        };
+
+        // 1. 单元测试：验证 GatewaySession.AllocateOutboundSequence() 触及硬上限时触发熔断并抛异常，绝不回绕
+        var fenceCallbacks = 0;
+        var unitSession = new GatewaySession(
+            protoOpts,
+            aeadRekeyThreshold: 0u,
+            aeadHardSequenceLimit: 4u,
+            onHardSequenceLimitReached: _ => Interlocked.Increment(ref fenceCallbacks));
+        var dummyKey = new byte[AesGcmPacketCipher.KeyBytes];
+        RandomNumberGenerator.Fill(dummyKey);
+        unitSession.SetActiveCrypto(dummyKey, 0x12345678u, epoch: 1u);
+
+        Assert.Equal(GatewaySession.ServerPushSequenceFlag | 1u, unitSession.AllocateOutboundSequence());
+        Assert.Equal(GatewaySession.ServerPushSequenceFlag | 2u, unitSession.AllocateOutboundSequence());
+        Assert.Equal(GatewaySession.ServerPushSequenceFlag | 3u, unitSession.AllocateOutboundSequence());
+        Assert.Throws<InvalidOperationException>(() => unitSession.AllocateOutboundSequence());
+        Assert.Equal(1, fenceCallbacks);
+
+        // 2. 端到端集成测试：客户端无视 Rekey 且上行序号触及 AeadHardSequenceLimit=6 -> 网关立刻熔断关连并累加 SequenceFenceCloses
+        var hmacSecret = new byte[32];
+        RandomNumberGenerator.Fill(hmacSecret);
+        long clockMs = 1_760_000_000_000L;
+        var authenticator = new HmacTicketGatewayAuthenticator(
+            hmacSecret,
+            new HmacTicketAuthenticatorOptions { RequireEcdhKeyExchange = true },
+            clockMsProvider: () => clockMs);
+
+        var gwOpts = new GatewayOptions
+        {
+            GatewayId = "gw-aead-fence",
+            AllowInsecureDevAuth = false,
+            AeadRekeyThreshold = 0u,     // 故意关闭自动 Rekey，迫使直撞硬上限围栏
+            AeadHardSequenceLimit = 6u,
+            Protocol = protoOpts,
+        };
+        gwOpts.Transport.Listeners.Add(new ListenEndpointOptions { Ip = "127.0.0.1", Port = 0, Protocol = TransportProtocol.Tcp });
+
+        await using var gw = new GatewayServer(gwOpts, authenticator: authenticator, outerForwarder: new SecureEchoForwarder());
+        gw.Start();
+        var gwEp = gw.GetBoundEndPoint(TransportProtocol.Tcp)!;
+
+        using var rawTcp = new TcpClient { NoDelay = true };
+        await rawTcp.ConnectAsync("127.0.0.1", gwEp.Port);
+        await using var rawStream = rawTcp.GetStream();
+
+        using var rawEcdh = PixiuSecurityPrimitives.CreateEphemeralP256(out var rawPub64);
+        var ticket = PixiuSecurityPrimitives.IssueSignedTicket(hmacSecret, new PixiuAuthTicket(5001, 6001, clockMs, clockMs + 60_000));
+        var authBody = PixiuSecurityPrimitives.AttachEphemeralEcdhPublicKey(ticket, rawPub64);
+
+        var authLen = protoOpts.FrameCodec.EncodeSinglePooled(GatewayProtoIds.AuthReq, 1u, authBody, 0u, protoOpts, out var rentedAuth);
+        await rawStream.WriteAsync(rentedAuth.AsMemory(0, authLen));
+        System.Buffers.ArrayPool<byte>.Shared.Return(rentedAuth);
+
+        GatewaySession? srvSession = null;
+        for (var i = 0; i < 200; i++)
+        {
+            if (gw.Sessions.TryGetByRoleId(6001, out srvSession) && srvSession is { IsAuthenticated: true }) break;
+            await Task.Delay(10);
+        }
+        Assert.NotNull(srvSession);
+
+        var sessionKey = srvSession!.SessionKeyBytes;
+        var sessionSeed = srvSession.CryptoSeed;
+
+        // 连续发送 msgId = 1..6；第 6 帧撞上 AeadHardSequenceLimit=6 触发熔断断连
+        for (uint seq = 1; seq <= 6; seq++)
+        {
+            var len = protoOpts.FrameCodec.EncodeSinglePooled(10500, seq, [0x42], sessionSeed, protoOpts, out var buf, sessionKey);
+            try
+            {
+                await rawStream.WriteAsync(buf.AsMemory(0, len));
+                await rawStream.FlushAsync();
+            }
+            catch (IOException)
+            {
+                break;
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(buf);
+            }
+        }
+
+        for (var i = 0; i < 200 && gw.Metrics.SequenceFenceCloses < 1; i++)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.Equal(1L, gw.Metrics.SequenceFenceCloses);
+    }
+
     private static void ClientOptionsFactory(out PixiuClientOptions opts)
     {
         opts = new PixiuClientOptions

@@ -8,7 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Pixiu.Outer.Orleans" Version="1.3.0" />
+    <PackageReference Include="Pixiu.Outer.Orleans" Version="1.3.2" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
   </ItemGroup>
 

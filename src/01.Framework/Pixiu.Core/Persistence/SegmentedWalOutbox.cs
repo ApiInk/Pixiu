@@ -45,7 +45,30 @@ public sealed class SegmentedWalOutbox : IWalOutbox
     private long _deletedSegmentCount;
     private long _evacuatedRecordCount;
     private long _compactedBytesReclaimed;
+    private int _midFileCorruptedRecords;
+    private bool _hasUnrecoveredCorruptedTail;
     private bool _disposed;
+
+    /// <summary>指示启动扫描是否发现尚未经 <see cref="RecoverUncommitted"/> 截断自愈的撕裂尾部。</summary>
+    public bool HasUnrecoveredCorruptedTail
+    {
+        get
+        {
+            lock (_writeLock) return _hasUnrecoveredCorruptedTail;
+        }
+    }
+
+    /// <inheritdoc />
+    public int MidFileCorruptedRecordsSkipped
+    {
+        get
+        {
+            lock (_writeLock)
+            {
+                return _midFileCorruptedRecords;
+            }
+        }
+    }
 
     /// <summary>获取分段 WAL 文件所在的根目录路径。</summary>
     public string DirectoryPath => _directory;
@@ -171,8 +194,24 @@ public sealed class SegmentedWalOutbox : IWalOutbox
             _activeBytes = RandomAccess.GetLength(_activeHandle);
             _segments[maxId].ByteLength = _activeBytes;
 
-            // 启动期非破坏性扫描所有分段以建立内存索引，潜在尾部撕裂留待 RecoverUncommitted 精确上报与截断
-            ScanAllSegmentsLocked(truncateCorruptedTails: false, deleteEmptySealed: false, out _);
+            // 启动期非破坏性扫描所有分段以建立内存索引；潜在尾部撕裂必须先 RecoverUncommitted 才能继续写入，
+            // 否则会在半条记录之后错位追加，导致后续全部合法记录不可恢复。
+            ScanAllSegmentsLocked(
+                truncateCorruptedTails: false,
+                deleteEmptySealed: false,
+                out var corruptedTailRecordsIgnored);
+            _hasUnrecoveredCorruptedTail = corruptedTailRecordsIgnored > 0;
+            _activeBytes = RandomAccess.GetLength(_activeHandle);
+            _segments[_activeSegmentId].ByteLength = _activeBytes;
+        }
+    }
+
+    private void EnsureNoUnrecoveredCorruptedTailLocked()
+    {
+        if (_hasUnrecoveredCorruptedTail)
+        {
+            throw new InvalidOperationException(
+                "Segmented WAL contains an unrecovered torn tail; call RecoverUncommitted() before writing or compacting.");
         }
     }
 
@@ -182,6 +221,7 @@ public sealed class SegmentedWalOutbox : IWalOutbox
         lock (_writeLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            EnsureNoUnrecoveredCorruptedTailLocked();
             if (_activeBytes >= _segmentMaxBytes)
             {
                 RollToNextSegmentLocked();
@@ -207,6 +247,7 @@ public sealed class SegmentedWalOutbox : IWalOutbox
         lock (_writeLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            EnsureNoUnrecoveredCorruptedTailLocked();
             if (_activeBytes >= _segmentMaxBytes)
             {
                 RollToNextSegmentLocked();
@@ -231,6 +272,8 @@ public sealed class SegmentedWalOutbox : IWalOutbox
                     seg.PendingEventIds.Remove(eventId);
                     if (entry.SegmentId != _activeSegmentId && seg.PendingEventIds.Count == 0)
                     {
+                        // 提交检查点所在的活动段必须先落稳，才能删除仍持有该事件 append 的旧段。
+                        if (!_fsyncOnWrite) RandomAccess.FlushToDisk(_activeHandle);
                         DeleteSealedSegmentLocked(entry.SegmentId, syncDir: true);
                     }
                 }
@@ -246,9 +289,15 @@ public sealed class SegmentedWalOutbox : IWalOutbox
         lock (_writeLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (flushToDisk)
+            if (!flushToDisk) return;
+
+            // GroupCommit 屏障必须覆盖所有可能仍被重投的事件：活动段 + 任何仍持有未提交记录的封口旧段。
+            RandomAccess.FlushToDisk(_activeHandle);
+            foreach (var seg in _segments.Values)
             {
-                RandomAccess.FlushToDisk(_activeHandle);
+                if (seg.SegmentId == _activeSegmentId || seg.PendingEventIds.Count == 0) continue;
+                using var handle = WalRecordBinaryCodec.OpenUnbufferedHandle(seg.FilePath);
+                RandomAccess.FlushToDisk(handle);
             }
         }
     }
@@ -259,10 +308,12 @@ public sealed class SegmentedWalOutbox : IWalOutbox
         lock (_writeLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            return ScanAllSegmentsLocked(
+            var records = ScanAllSegmentsLocked(
                 truncateCorruptedTails: true,
                 deleteEmptySealed: true,
                 out corruptedTailRecordsIgnored);
+            _hasUnrecoveredCorruptedTail = false;
+            return records;
         }
     }
 
@@ -272,6 +323,7 @@ public sealed class SegmentedWalOutbox : IWalOutbox
         lock (_writeLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            EnsureNoUnrecoveredCorruptedTailLocked();
             if (_fsyncOnWrite)
             {
                 RandomAccess.FlushToDisk(_activeHandle);
@@ -328,6 +380,8 @@ public sealed class SegmentedWalOutbox : IWalOutbox
                 prevSeg.PendingEventIds.Remove(rec.EventId);
                 if (prevSeg.PendingEventIds.Count == 0)
                 {
+                    // 新副本尚未落稳前不得删除旧段，否则掉电后两份副本同时丢失。
+                    if (!_fsyncOnWrite) RandomAccess.FlushToDisk(_activeHandle);
                     DeleteSealedSegmentLocked(prevSegId, syncDir: true);
                 }
             }
@@ -510,6 +564,7 @@ public sealed class SegmentedWalOutbox : IWalOutbox
         _uncommitted.Clear();
         _nextOrderSeq = 0;
         corruptedTailRecordsIgnored = 0;
+        var midFileCorrupted = 0;
 
         foreach (var kv in _segments)
         {
@@ -530,7 +585,8 @@ public sealed class SegmentedWalOutbox : IWalOutbox
                     _activeHandle,
                     segId,
                     truncateCorruptedTails,
-                    ref corruptedTailRecordsIgnored);
+                    ref corruptedTailRecordsIgnored,
+                    ref midFileCorrupted);
                 _activeBytes = RandomAccess.GetLength(_activeHandle);
                 seg.ByteLength = _activeBytes;
             }
@@ -546,10 +602,13 @@ public sealed class SegmentedWalOutbox : IWalOutbox
                     h,
                     segId,
                     truncateCorruptedTails,
-                    ref corruptedTailRecordsIgnored);
+                    ref corruptedTailRecordsIgnored,
+                    ref midFileCorrupted);
                 seg.ByteLength = RandomAccess.GetLength(h);
             }
         }
+
+        _midFileCorruptedRecords = midFileCorrupted;
 
         if (deleteEmptySealed)
         {
@@ -593,10 +652,14 @@ public sealed class SegmentedWalOutbox : IWalOutbox
         SafeFileHandle handle,
         long segId,
         bool truncateCorruptedTail,
-        ref int corruptedTailRecordsIgnored)
+        ref int corruptedTailRecordsIgnored,
+        ref int midFileCorruptedRecords)
     {
         Span<byte> buf = stackalloc byte[RecordSize];
+        Span<byte> probeBuf = stackalloc byte[RecordSize];
         long validOffset = 0;
+        var fileLength = RandomAccess.GetLength(handle);
+        long probedValidOffset = -1;
 
         while (true)
         {
@@ -610,6 +673,15 @@ public sealed class SegmentedWalOutbox : IWalOutbox
 
             if (!WalRecordBinaryCodec.TryDecodeRecord(buf, out var recType, out var rec))
             {
+                // 中部损坏（其后仍有校验通过的记录）：跳过损坏槽位并继续扫描，绝不截断其后的有效未投递记录
+                if (validOffset < probedValidOffset ||
+                    WalRecordBinaryCodec.TryFindNextValidRecord(handle, validOffset + RecordSize, fileLength, probeBuf, out probedValidOffset))
+                {
+                    midFileCorruptedRecords++;
+                    validOffset += RecordSize;
+                    continue;
+                }
+
                 corruptedTailRecordsIgnored++;
                 break;
             }

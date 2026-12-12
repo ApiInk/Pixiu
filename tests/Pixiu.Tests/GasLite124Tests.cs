@@ -264,18 +264,33 @@ public sealed class GasLite124Tests
         Assert.Equal(1, SpatialTargetQuery.QueryScene(scene, in healArea, in healFilter, healTarget));
         Assert.Equal(allyLowRatio, healTarget[0].Key);
 
-        // D. 严苛零 GC 堆分配证明：预热后连续执行 1,000 次多实体空间几何选怪，当前线程堆分配严格为 0 字节！
+        // D. 严苛零 GC 堆分配证明：预热分层 JIT 与 ArrayPool 桶后连续执行 1,000 次多实体空间几何选怪，当前线程堆分配严格为 0 字节！
         var inspector = new EcsTargetInspector(scene, defaultBodyRadius: 15f);
         var beamArea = TargetArea.FromBeam(Vec2.Zero, Vec2.UnitX, length: 400f, width: 80f);
-        _ = SpatialTargetQuery.Query(scene.Aoi, in beamArea, in hostileFilter, ref inspector, allThree);
+
+        static int RunSpatialBatch(
+            DualRingGridAoi aoi,
+            in TargetArea sArea,
+            in TargetArea bArea,
+            in TargetFilter filter,
+            ref EcsTargetInspector insp,
+            Span<TargetHit> bufA,
+            Span<TargetHit> bufB,
+            int count)
+        {
+            var sum = 0;
+            for (var i = 0; i < count; i++)
+            {
+                sum += SpatialTargetQuery.Query(aoi, in sArea, in filter, ref insp, bufA);
+                sum += SpatialTargetQuery.Query(aoi, in bArea, in filter, ref insp, bufB);
+            }
+            return sum;
+        }
+
+        _ = RunSpatialBatch(scene.Aoi, in sectorArea, in beamArea, in hostileFilter, ref inspector, allThree, hits, 200);
 
         var allocBefore = GC.GetAllocatedBytesForCurrentThread();
-        var acc = 0;
-        for (var i = 0; i < 1000; i++)
-        {
-            acc += SpatialTargetQuery.Query(scene.Aoi, in sectorArea, in hostileFilter, ref inspector, allThree);
-            acc += SpatialTargetQuery.Query(scene.Aoi, in beamArea, in hostileFilter, ref inspector, hits);
-        }
+        var acc = RunSpatialBatch(scene.Aoi, in sectorArea, in beamArea, in hostileFilter, ref inspector, allThree, hits, 1000);
         var allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
         Assert.True(acc > 0);
         Assert.Equal(0, allocDelta);
@@ -672,13 +687,19 @@ public sealed class GasLite124Tests
             RawDamage = 4,
             NowMs = 5000,
         };
-        _ = pipeline.ExecuteDamage(in warmTx);
+        // 预热分层 JIT / OSR（完整执行一轮 1,000 次热循环确保 Tier 1 + OSR 全部就绪）
+        static void RunDamageBatch(CombatHookPipeline pipe, in DamageTransaction tx, int count)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                _ = pipe.ExecuteDamage(in tx);
+            }
+        }
+
+        RunDamageBatch(pipeline, in warmTx, 1000);
 
         var allocStart = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < 1000; i++)
-        {
-            _ = pipeline.ExecuteDamage(in warmTx);
-        }
+        RunDamageBatch(pipeline, in warmTx, 1000);
         var allocUsed = GC.GetAllocatedBytesForCurrentThread() - allocStart;
         Assert.Equal(0, allocUsed);
     }

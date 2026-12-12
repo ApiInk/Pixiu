@@ -78,6 +78,28 @@ public interface ISessionCryptoContext
     /// 获取可选的 256 位（32 字节）AEAD 会话密钥切片；默认返回空切片表示未启用 AEAD 模式。
     /// </summary>
     ReadOnlySpan<byte> SessionKey => ReadOnlySpan<byte>.Empty;
+
+    /// <summary>
+    /// 获取 Rekey 密钥平滑轮换过渡期的备用 32 位加密种子（无进行中的轮换时返回 0）。
+    /// </summary>
+    uint SecondaryCryptoSeed => 0;
+
+    /// <summary>
+    /// 获取 Rekey 密钥平滑轮换过渡期的备用 256 位 AEAD 会话密钥切片（网关侧为待激活新密钥，客户端侧为待退场旧密钥；默认空切片）。
+    /// </summary>
+    ReadOnlySpan<byte> SecondarySessionKey => ReadOnlySpan<byte>.Empty;
+
+    /// <summary>当解码器使用主活动密钥成功完成 AEAD 验签解密时触发通知（用于客户端退场旧密钥等过渡清理）。</summary>
+    void OnDecryptedWithPrimaryKey(ushort protoId, uint messageId) { }
+
+    /// <summary>当解码器命中备用过渡密钥成功完成 AEAD 验签解密时触发通知（用于网关确认 <c>RekeyAck</c> 确由新密钥签名）。</summary>
+    void OnDecryptedWithSecondaryKey(ushort protoId, uint messageId) { }
+
+    /// <summary>可选的会话级缓存 <see cref="AesGcmSessionCipher"/> 主活动句柄（复用原生 AES-NI 句柄，避免热路径每包 <c>new AesGcm</c>）。</summary>
+    AesGcmSessionCipher? PrimaryAeadSessionCipher => null;
+
+    /// <summary>可选的 Rekey 过渡期备用 <see cref="AesGcmSessionCipher"/> 句柄。</summary>
+    AesGcmSessionCipher? SecondaryAeadSessionCipher => null;
 }
 
 /// <summary>

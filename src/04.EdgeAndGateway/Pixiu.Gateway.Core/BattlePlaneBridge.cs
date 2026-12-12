@@ -23,6 +23,9 @@ public readonly record struct DiscoveredBattleNode(string NodeId, string Host, i
 /// </remarks>
 public sealed class BattlePlaneBridge : IBattlePlaneForwarder, IAsyncDisposable
 {
+    /// <summary>向战斗节点发送业务自定义控制面 RPC 的最小编号（<c>1..100</c> 保留给框架内置 RPC）。</summary>
+    public const ushort CustomRpcMinId = 101;
+
     private readonly string _gatewayId;
     private readonly ConcurrentDictionary<string, InternalRpcClient> _nodes = new();
     private readonly ConcurrentDictionary<string, IPEndPoint> _nodeEndpoints = new();
@@ -248,6 +251,46 @@ public sealed class BattlePlaneBridge : IBattlePlaneForwarder, IAsyncDisposable
 
         using var _ = await conn.CallRpcAsync(2 /* 离开场景 RPC */, roleId, sceneId, ReadOnlyMemory<byte>.Empty, 5000, ct)
             .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 复用既有 <c>InternalRpc</c> 长连接向指定战斗节点发起业务自定义控制面 RPC（需在目标 <c>BattleNodeServer</c> 注册对应 <c>rpcId &gt;= 101</c> 处理器）。
+    /// </summary>
+    /// <param name="battleNodeId">目标战斗节点标识。</param>
+    /// <param name="rpcId">自定义控制面 RPC 编号（必须 <c>&gt;= 101</c>，例如 <c>101..120</c>）。</param>
+    /// <param name="roleId">关联角色 ID（无特定角色时传 0）。</param>
+    /// <param name="sceneId">关联场景实例 ID（无特定场景时传 0）。</param>
+    /// <param name="payload">自定义二进制请求载荷。</param>
+    /// <param name="timeoutMs">RPC 等待超时（毫秒，默认 5000ms）。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <returns>包含成功标志与二进制应答载荷的 <see cref="CustomInternalRpcResult"/>；节点未连接或熔断时返回失败。</returns>
+    public async ValueTask<CustomInternalRpcResult> CallCustomRpcAsync(
+        string battleNodeId,
+        ushort rpcId,
+        long roleId,
+        long sceneId,
+        ReadOnlyMemory<byte> payload,
+        int timeoutMs = 5000,
+        CancellationToken ct = default)
+    {
+        if (rpcId < CustomRpcMinId)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(rpcId),
+                rpcId,
+                $"Custom battle control RPC ID must be >= {CustomRpcMinId} (1..{CustomRpcMinId - 1} are reserved for framework built-in RPCs).");
+        }
+
+        if (string.IsNullOrEmpty(battleNodeId) ||
+            !_nodes.TryGetValue(battleNodeId, out var client) ||
+            client.Connection is not { IsClosed: false } conn)
+        {
+            return CustomInternalRpcResult.Fail();
+        }
+
+        using var res = await conn.CallRpcAsync(rpcId, roleId, sceneId, payload, timeoutMs, ct)
+            .ConfigureAwait(false);
+        return new CustomInternalRpcResult(res.Flags == 1, res.CopyPayload());
     }
 
     /// <summary>

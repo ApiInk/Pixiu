@@ -215,9 +215,15 @@ public sealed class LoginAdmissionController : IAsyncDisposable
     {
         lock (_lock)
         {
-            // 同一会话重复发送 AuthReq 时保持幂等，不重复占坑
+            // 同一会话重复发送 AuthReq 时保持幂等，不重复占坑，但必须刷新为最新票据与优先级。
             if (_bySessionId.TryGetValue(session.SessionId, out var existing))
             {
+                _orderedQueue.Remove(existing);
+                existing.AuthMessageId = authMessageId;
+                existing.AuthPayload = authPayload.ToArray();
+                existing.Priority = priority;
+                _orderedQueue.Add(existing);
+
                 totalQueued = _orderedQueue.Count;
                 position = ComputePositionLocked(existing);
                 estimatedWaitSec = EstimateWaitSeconds(position);

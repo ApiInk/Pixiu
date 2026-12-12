@@ -157,11 +157,14 @@ public sealed class PixiuGatewayNodeConfig : IPixiuNodeConfig
     public int TcpBacklog { get; set; } = 8192;
 
     // ── 内嵌监控与健康检查端点配置 ──────────────────────────────────────────
-    /// <summary>内嵌 HTTP 监控与健康检查监听 IP（默认 <c>"0.0.0.0"</c>）。</summary>
-    public string MonitoringHttpIp { get; set; } = "0.0.0.0";
+    /// <summary>内嵌 HTTP 监控与健康检查监听 IP（默认 <c>"127.0.0.1"</c>，与 <c>GatewayOptions</c> 安全默认保持一致；暴露公网/非环回网卡时必须配置 <see cref="MonitoringHttpBearerToken"/>）。</summary>
+    public string MonitoringHttpIp { get; set; } = "127.0.0.1";
 
-    /// <summary>内嵌 HTTP 监控与健康检查端口（默认 15000；设为 -1 表示禁用监控 HTTP 服务）。</summary>
-    public int MonitoringHttpPort { get; set; } = 15000;
+    /// <summary>内嵌 HTTP 监控与健康检查端口（默认 <c>-1</c> 表示禁用监控 HTTP 服务；<c>0</c> 表示启用并由系统分配临时端口；按需显式配置如 15000 开启）。</summary>
+    public int MonitoringHttpPort { get; set; } = -1;
+
+    /// <summary>监控与运维 HTTP 控制面可选 Bearer Token（非环回地址开启监控端口时必填）。</summary>
+    public string MonitoringHttpBearerToken { get; set; } = string.Empty;
 
     /// <summary>监控采样周期（毫秒，默认 1000ms）。</summary>
     public int MetricsSampleIntervalMs { get; set; } = 1000;
@@ -212,6 +215,9 @@ public sealed class PixiuGatewayNodeConfig : IPixiuNodeConfig
 
     /// <summary>是否显式允许未配置鉴权器时使用无凭证开发占位鉴权（默认 <see langword="false"/>，安全默认关闭 Fail-Closed）。</summary>
     public bool AllowInsecureDevAuth { get; set; }
+
+    /// <summary>是否启用 AES-256-GCM 认证加密（AEAD，含方向域隔离、强制防重放与自动 HKDF-SHA256 Rekey；公网非 TLS 部署强烈建议设为 <see langword="true"/>）。</summary>
+    public bool UseAesGcmAead { get; set; }
 
     /// <summary>可选的生产级 <c>HMAC-SHA256</c> 票据共享密钥十六进制字符串（至少 64 个十六进制字符 = 32 字节；推荐通过 <c>PIXIU_AUTHHMACSECRETHEX</c> 环境变量注入）。</summary>
     public string AuthHmacSecretHex { get; set; } = string.Empty;
@@ -317,6 +323,14 @@ public sealed class PixiuGatewayNodeConfig : IPixiuNodeConfig
             errors.Add($"不支持的压缩算法 CompressionAlgorithm='{CompressionAlgorithm}'（仅支持 none / brotli / deflate）");
         }
 
+        // 与 GatewayServer 启用判定（MonitoringHttpPort >= 0，0 表示系统分配临时端口）严格一致，杜绝端口 0 绕过公网鉴权校验
+        if (MonitoringHttpPort >= 0 &&
+            !IsLoopbackIp(MonitoringHttpIp) &&
+            string.IsNullOrWhiteSpace(MonitoringHttpBearerToken))
+        {
+            errors.Add($"MonitoringHttpIp='{MonitoringHttpIp}' 在非环回地址开启监控端口 {MonitoringHttpPort} 时必须配置 {nameof(MonitoringHttpBearerToken)}，禁止无鉴权公网暴露监控端点");
+        }
+
         if (!string.IsNullOrWhiteSpace(WebSocketTlsCertPath) && !File.Exists(WebSocketTlsCertPath))
         {
             errors.Add($"WSS TLS 证书文件不存在：{WebSocketTlsCertPath}");
@@ -325,6 +339,30 @@ public sealed class PixiuGatewayNodeConfig : IPixiuNodeConfig
         ValidateEndpoints(BattleNodes, nameof(BattleNodes), errors);
         ValidateEndpoints(OuterNodes, nameof(OuterNodes), errors);
         return errors;
+    }
+
+    /// <summary>敏感字段导出脱敏占位符。</summary>
+    internal const string RedactedSecretPlaceholder = "***";
+
+    /// <summary>
+    /// 创建一份敏感字段（监控 Bearer Token、票据 HMAC 密钥、WSS 证书密码）非空时替换为 <c>"***"</c> 的浅拷贝，供日志/诊断导出使用（不修改原对象）。
+    /// </summary>
+    internal PixiuGatewayNodeConfig CloneWithRedactedSecrets()
+    {
+        var clone = (PixiuGatewayNodeConfig)MemberwiseClone();
+        clone.MonitoringHttpBearerToken = Redact(MonitoringHttpBearerToken);
+        clone.AuthHmacSecretHex = Redact(AuthHmacSecretHex);
+        clone.WebSocketTlsCertPassword = Redact(WebSocketTlsCertPassword);
+        return clone;
+
+        static string Redact(string value) => string.IsNullOrEmpty(value) ? value : PixiuGatewayNodeConfig.RedactedSecretPlaceholder;
+    }
+
+    internal static bool IsLoopbackIp(string ip)
+    {
+        if (string.IsNullOrWhiteSpace(ip)) return false;
+        if (string.Equals(ip, "localhost", StringComparison.OrdinalIgnoreCase)) return true;
+        return IPAddress.TryParse(ip, out var parsed) && IPAddress.IsLoopback(parsed);
     }
 
     internal static void ValidateIp(string ip, string fieldName, List<string> errors)
@@ -445,6 +483,16 @@ public sealed class PixiuBattleNodeConfig : IPixiuNodeConfig
         PixiuGatewayNodeConfig.ValidateEndpoints(OuterEndpoints, nameof(OuterEndpoints), errors);
         return errors;
     }
+
+    internal PixiuBattleNodeConfig CloneWithRedactedSecrets()
+    {
+        var clone = (PixiuBattleNodeConfig)MemberwiseClone();
+        clone.Settings = Settings.ToDictionary(
+            static kv => kv.Key,
+            static kv => string.IsNullOrEmpty(kv.Value) ? kv.Value : PixiuGatewayNodeConfig.RedactedSecretPlaceholder,
+            Settings.Comparer);
+        return clone;
+    }
 }
 
 /// <summary>
@@ -539,5 +587,22 @@ public sealed class PixiuOuterNodeConfig : IPixiuNodeConfig
         PixiuGatewayNodeConfig.CheckPortConflict(tcpPorts, SiloPort, nameof(SiloPort), errors);
         PixiuGatewayNodeConfig.CheckPortConflict(tcpPorts, OrleansGatewayPort, nameof(OrleansGatewayPort), errors);
         return errors;
+    }
+
+    internal PixiuOuterNodeConfig CloneWithRedactedSecrets()
+    {
+        var clone = (PixiuOuterNodeConfig)MemberwiseClone();
+        clone.ClusteringConnectionString = Redact(ClusteringConnectionString);
+        clone.ConnectionStrings = ConnectionStrings.ToDictionary(
+            static kv => kv.Key,
+            static kv => string.IsNullOrEmpty(kv.Value) ? kv.Value : PixiuGatewayNodeConfig.RedactedSecretPlaceholder,
+            ConnectionStrings.Comparer);
+        clone.Settings = Settings.ToDictionary(
+            static kv => kv.Key,
+            static kv => string.IsNullOrEmpty(kv.Value) ? kv.Value : PixiuGatewayNodeConfig.RedactedSecretPlaceholder,
+            Settings.Comparer);
+        return clone;
+
+        static string Redact(string value) => string.IsNullOrEmpty(value) ? value : PixiuGatewayNodeConfig.RedactedSecretPlaceholder;
     }
 }

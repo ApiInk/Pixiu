@@ -27,6 +27,8 @@ public static class BattleProtoIds
     public const ushort RpcLeaveScene = 2;
     /// <summary>内部控制 RPC：查询场景运行统计指标。</summary>
     public const ushort RpcGetSceneStats = 3;
+    /// <summary>业务自定义战斗节点控制面 RPC 的最小可用编号（<c>1..100</c> 保留给框架内置控制 RPC）。</summary>
+    public const ushort CustomRpcMinId = 101;
 }
 
 /// <summary>

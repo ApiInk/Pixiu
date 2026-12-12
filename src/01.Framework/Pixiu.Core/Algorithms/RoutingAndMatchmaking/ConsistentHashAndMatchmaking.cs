@@ -184,10 +184,10 @@ public sealed class ConsistentHashRing<TNode> where TNode : notnull
 
     private void RebuildRing()
     {
-        var totalSlots = 0;
+        long totalSlots = 0;
         foreach (var (_, (_, weight)) in _nodes)
         {
-            totalSlots += weight * _virtualNodesPerUnitWeight;
+            totalSlots += (long)weight * _virtualNodesPerUnitWeight;
         }
 
         if (totalSlots == 0)
@@ -196,13 +196,20 @@ public sealed class ConsistentHashRing<TNode> where TNode : notnull
             return;
         }
 
-        var list = new RingEntry[totalSlots];
+        if (totalSlots > int.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(_nodes),
+                $"Total virtual node slots ({totalSlots}) exceed int.MaxValue; reduce node weight or virtualNodesPerUnitWeight.");
+        }
+
+        var list = new RingEntry[(int)totalSlots];
         var idx = 0;
         var sb = new StringBuilder(64);
 
         foreach (var (key, (node, weight)) in _nodes)
         {
-            var vCount = weight * _virtualNodesPerUnitWeight;
+            var vCount = (int)((long)weight * _virtualNodesPerUnitWeight);
             for (var v = 0; v < vCount; v++)
             {
                 sb.Clear();

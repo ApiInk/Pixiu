@@ -35,6 +35,9 @@ public sealed class PixiuClientOptions
 
     /// <summary><see cref="PixiuGameClient.RequestAsync{TRequest, TResponse}"/> 的默认单次请求等待应答超时时长（默认 10 秒）。</summary>
     public TimeSpan DefaultRequestTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>启用 AEAD 加密时的客户端出站 31 位序号硬上限围栏（默认 <c>0x7FFF_FFF0</c>），触及上限且未收到服务端 Rekey 时拒绝回绕发包。</summary>
+    public uint AeadHardSequenceLimit { get; set; } = 0x7FFF_FFF0u;
 }
 
 /// <summary>
@@ -101,16 +104,78 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
     private byte[]? _pendingAuthClientPub64;
     private bool _ownsPendingAuthEcdh;
 
+    private sealed class ClientCryptoState(byte[] key, uint seed, uint epoch)
+    {
+        public static readonly ClientCryptoState Empty = new([], 0u, 0u);
+        public byte[] Key { get; } = key;
+        public uint Seed { get; } = seed;
+        public uint Epoch { get; } = epoch;
+
+        // 设计说明：代际切换后不主动 Dispose 旧状态的 AesGcmSessionCipher——接收循环与并发发送方可能仍持有旧状态引用，
+        // 提前释放会引发用后释放；旧状态不再被引用后，底层 AesGcm 的 SafeHandle 由终结器安全回收。
+        public AesGcmSessionCipher? CachedAesGcm { get; } =
+            key.Length == AesGcmPacketCipher.KeyBytes ? new AesGcmSessionCipher(key) : null;
+    }
+
+    private const int PreviousKeyGracePackets = 64;
     private uint _messageSeq;
-    private byte[] _sessionKey = [];
+    private uint _previousMessageSeq;
+    private volatile ClientCryptoState _activeCrypto = ClientCryptoState.Empty;
+    private volatile ClientCryptoState _previousCrypto = ClientCryptoState.Empty;
+    private int _primaryPacketsSinceRekey;
     private double _lastRttMs;
     private volatile bool _reconnectingPlainHandshake;
+    private volatile bool _transportClosed = true;
+    private int _disconnectNotified = 1;
 
     /// <summary>当前会话已协商的加密种子。</summary>
-    public uint CryptoSeed { get; private set; }
+    public uint CryptoSeed
+    {
+        get => _activeCrypto.Seed;
+        private set
+        {
+            var cur = _activeCrypto;
+            _activeCrypto = new ClientCryptoState(cur.Key, value, cur.Epoch == 0 && value != 0 ? 1u : cur.Epoch);
+        }
+    }
+
+    /// <inheritdoc />
+    uint ISessionCryptoContext.CryptoSeed => _reconnectingPlainHandshake ? 0u : _activeCrypto.Seed;
+
+    /// <summary>当前生效的会话密钥代际号（初始鉴权为 1，每次 Rekey 递增）。</summary>
+    public uint KeyEpoch => _activeCrypto.Epoch;
 
     /// <summary>可选的 256 位 AEAD 会话密钥切片。</summary>
-    public ReadOnlySpan<byte> SessionKey => _reconnectingPlainHandshake ? ReadOnlySpan<byte>.Empty : _sessionKey;
+    public ReadOnlySpan<byte> SessionKey => _reconnectingPlainHandshake ? ReadOnlySpan<byte>.Empty : _activeCrypto.Key;
+
+    /// <inheritdoc />
+    uint ISessionCryptoContext.SecondaryCryptoSeed => _reconnectingPlainHandshake ? 0u : _previousCrypto.Seed;
+
+    /// <inheritdoc />
+    ReadOnlySpan<byte> ISessionCryptoContext.SecondarySessionKey => _reconnectingPlainHandshake ? ReadOnlySpan<byte>.Empty : _previousCrypto.Key;
+
+    /// <inheritdoc />
+    AesGcmSessionCipher? ISessionCryptoContext.PrimaryAeadSessionCipher => _reconnectingPlainHandshake ? null : _activeCrypto.CachedAesGcm;
+
+    /// <inheritdoc />
+    AesGcmSessionCipher? ISessionCryptoContext.SecondaryAeadSessionCipher => _reconnectingPlainHandshake ? null : _previousCrypto.CachedAesGcm;
+
+    /// <inheritdoc />
+    void ISessionCryptoContext.OnDecryptedWithPrimaryKey(ushort protoId, uint messageId)
+    {
+        if (protoId != GatewayProtoIds.RekeyNotify && _previousCrypto.Key.Length > 0)
+        {
+            // 保留短过渡窗口（64 帧）以容忍服务端多线程并发 SendPacketAsync 导致的极少量旧代际帧晚于新代际帧入队，
+            // 过渡完成后立即清空旧密钥恢复原地零拷贝解密热路径
+            if (Interlocked.Increment(ref _primaryPacketsSinceRekey) >= PreviousKeyGracePackets)
+            {
+                _previousCrypto = ClientCryptoState.Empty;
+            }
+        }
+    }
+
+    /// <summary>当会话自动完成透明密钥轮换（Rekey）并切换到新代际密钥时触发，参数为新密钥代际号。</summary>
+    public event Action<uint>? SessionRekeyed;
 
     /// <summary>已鉴权的角色 ID。</summary>
     public long RoleId { get; private set; }
@@ -121,10 +186,14 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
     /// <summary>当前路由版本号（每次无缝重连成功后由网关递增返回）。</summary>
     public int RouteVersion { get; private set; }
 
+    /// <summary>当底层 TCP/WebSocket 传输断开（对端主动关闭、网络故障或本地断开）时触发（每次连接严格触发一次）。</summary>
+    public event Action<Exception?>? Disconnected;
+
     /// <summary>当前底层传输是否处于已连接状态。</summary>
     public bool IsConnected =>
-        (_tcpClient is { Connected: true }) ||
-        (_webSocket is { State: WebSocketState.Open });
+        !_transportClosed &&
+        ((_tcpClient is { Connected: true }) ||
+         (_webSocket is { State: WebSocketState.Open }));
 
     /// <summary>最近一次心跳测得的往返延迟 RTT（毫秒）。</summary>
     public double LastRttMs => Volatile.Read(ref _lastRttMs);
@@ -155,7 +224,13 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
     }
 
     /// <summary>设置 256 位 AEAD 会话密钥（启用 AES-256-GCM 认证加密时使用）。</summary>
-    public void SetSessionKey(byte[] sessionKey) => _sessionKey = sessionKey ?? [];
+    public void SetSessionKey(byte[] sessionKey)
+    {
+        var key = sessionKey ?? [];
+        var cur = _activeCrypto;
+        _activeCrypto = new ClientCryptoState(key, cur.Seed, cur.Epoch == 0 && key.Length > 0 ? 1u : cur.Epoch);
+        _previousCrypto = ClientCryptoState.Empty;
+    }
 
     /// <summary>通过 TCP 连接到网关。</summary>
     public async Task ConnectTcpAsync(string host, int port, CancellationToken ct = default)
@@ -168,6 +243,8 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
         await tcp.ConnectAsync(host, port, linked.Token).ConfigureAwait(false);
         _tcpClient = tcp;
         _tcpStream = tcp.GetStream();
+        _transportClosed = false;
+        Volatile.Write(ref _disconnectNotified, 0);
         StartReceivePipeline();
     }
 
@@ -188,6 +265,8 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
 
         await ws.ConnectAsync(wsUri, linked.Token).ConfigureAwait(false);
         _webSocket = ws;
+        _transportClosed = false;
+        Volatile.Write(ref _disconnectNotified, 0);
         StartReceivePipeline();
     }
 
@@ -197,16 +276,40 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
     public async Task<ClientAuthResult> AuthenticateAsync(ReadOnlyMemory<byte> authPayload, CancellationToken ct = default)
     {
         var tcs = new TaskCompletionSource<ClientAuthResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pendingAuth = tcs;
-
-        using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
-        await SendAsync(GatewayProtoIds.AuthReq, authPayload, ct).ConfigureAwait(false);
-        var res = await tcs.Task.ConfigureAwait(false);
-        if (res.Success)
+        if (Interlocked.CompareExchange(ref _pendingAuth, tcs, null) is not null)
         {
-            StartHeartbeatLoopIfEnabled();
+            throw new InvalidOperationException("Another authentication handshake is already in flight.");
         }
-        return res;
+
+        var timeout = _options.DefaultRequestTimeout > TimeSpan.Zero ? _options.DefaultRequestTimeout : TimeSpan.FromSeconds(10);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(timeout);
+        using var reg = timeoutCts.Token.Register(() =>
+        {
+            if (ct.IsCancellationRequested)
+            {
+                tcs.TrySetCanceled(ct);
+            }
+            else
+            {
+                tcs.TrySetException(new TimeoutException($"Authentication handshake timed out after {timeout.TotalMilliseconds:F0} ms."));
+            }
+        });
+
+        try
+        {
+            await SendAsync(GatewayProtoIds.AuthReq, authPayload, timeoutCts.Token).ConfigureAwait(false);
+            var res = await tcs.Task.ConfigureAwait(false);
+            if (res.Success)
+            {
+                StartHeartbeatLoopIfEnabled();
+            }
+            return res;
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _pendingAuth, null, tcs);
+        }
     }
 
     /// <summary>便捷重载：使用 64 位角色 ID 作为默认开发鉴权载荷发起登录（仅用于网关显式开启 <c>AllowInsecureDevAuth = true</c> 的本地测试环境）。</summary>
@@ -280,7 +383,6 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
     public async Task<ClientAuthResult> ReconnectTcpAsync(string host, int port, CancellationToken ct = default)
     {
         EnsureHasReconnectToken();
-        CryptoSeed = 0; // 重连握手帧按明文发送，服务端恢复后重新下发加密种子
         _reconnectingPlainHandshake = true;
         try
         {
@@ -299,7 +401,6 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
     public async Task<ClientAuthResult> ReconnectWebSocketAsync(Uri wsUri, CancellationToken ct = default)
     {
         EnsureHasReconnectToken();
-        CryptoSeed = 0;
         _reconnectingPlainHandshake = true;
         try
         {
@@ -407,11 +508,27 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
         byte[]? rented = null;
         try
         {
-            uint next;
-            do
+            var crypto = _reconnectingPlainHandshake ? ClientCryptoState.Empty : _activeCrypto;
+            var isAead = _options.Protocol.AeadCipher is not null && crypto.Key.Length > 0;
+            var limit = _options.AeadHardSequenceLimit == 0 ? 0x7FFF_FFF0u : Math.Min(_options.AeadHardSequenceLimit, 0x7FFF_FFFFu);
+            var next = NextOutboundSequence(isAead);
+
+            // 对所有发送（含即发即弃消息）跳过仍处于挂起等待的关联序号，确保任何上行帧序号绝不等于在途请求序号
+            // （例如 Rekey 重置游标后旧代际尚未应答的请求），杜绝应答错配
+            var skips = 0;
+            while (!_pendingRequests.IsEmpty &&
+                   _pendingRequests.ContainsKey(next) &&
+                   (!isAead || next < limit) &&
+                   skips++ <= _pendingRequests.Count)
             {
-                next = Interlocked.Increment(ref _messageSeq);
-            } while (next == 0);
+                next = NextOutboundSequence(isAead);
+            }
+
+            if (isAead && protoId != GatewayProtoIds.RekeyAck && (next >= limit || next >= 0x8000_0000u || next == 0))
+            {
+                throw new InvalidOperationException(
+                    $"Client AEAD outbound sequence hard limit ({limit}) reached before server rekey completed; refusing to wrap Nonce.");
+            }
             msgId = next;
 
             // 在写入底层传输流之前先行登记挂起等待槽位，100% 消除本机极速回包先于注册到达的竞态，同时确保线上帧序号严格单调有序
@@ -420,14 +537,25 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
                 _pendingRequests[msgId] = pendingSlot;
             }
 
-            var len = _options.Protocol.FrameCodec.EncodeSinglePooled(
-                protoId,
-                msgId,
-                payload.Span,
-                CryptoSeed,
-                _options.Protocol,
-                out rented,
-                SessionKey);
+            var len = crypto.CachedAesGcm is not null && _options.Protocol.FrameCodec is DefaultGamePacketFrameCodec
+                ? GamePacketEncoder.EncodeSinglePooled(
+                    protoId,
+                    msgId,
+                    payload.Span,
+                    crypto.Seed,
+                    _options.Protocol,
+                    out rented,
+                    crypto.Key,
+                    PacketDirection.ClientToServer,
+                    crypto.CachedAesGcm)
+                : _options.Protocol.FrameCodec.EncodeSinglePooled(
+                    protoId,
+                    msgId,
+                    payload.Span,
+                    crypto.Seed,
+                    _options.Protocol,
+                    out rented,
+                    crypto.Key);
 
             if (_tcpStream is not null)
             {
@@ -462,6 +590,78 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
     /// <summary>断开当前底层网络连接（保留 <see cref="RoleId"/> 与 <see cref="ReconnectToken"/> 以便稍后无缝重连）。</summary>
     public Task DisconnectAsync() => DisconnectTransportOnlyAsync();
 
+    private uint NextOutboundSequence(bool isAead)
+    {
+        var next = Interlocked.Increment(ref _messageSeq);
+        if (isAead)
+        {
+            return next;
+        }
+
+        next &= 0x7FFF_FFFFu;
+        if (next == 0)
+        {
+            next = 1u;
+            Volatile.Write(ref _messageSeq, 1u);
+        }
+
+        return next;
+    }
+
+    /// <summary>
+    /// 解析状态码 2 的 AEAD 掩码重连应答：37 字节新格式按 keyEpoch 在当前/上一代际密钥间择一并常量时间校验密钥确认标签；
+    /// 25 字节旧格式使用当前生效密钥解掩码（兼容旧网关）。
+    /// </summary>
+    /// <param name="span">完整 ReconnectRes 负载。</param>
+    /// <param name="routeVersion">应答携带的新路由版本号。</param>
+    /// <param name="seed">输出恢复的会话种子。</param>
+    /// <param name="rotatedToken">输出轮换后的重连令牌。</param>
+    /// <param name="rollbackTo">若网关仍停留在 Rekey 前的旧代际，输出需要回滚到的旧密钥状态；否则为 <see langword="null"/>。</param>
+    /// <returns>应答可信且解析成功返回 <see langword="true"/>；密钥代际无法匹配或标签校验失败返回 <see langword="false"/>。</returns>
+    private bool TryOpenMaskedReconnectResponse(
+        ReadOnlySpan<byte> span,
+        int routeVersion,
+        out uint seed,
+        out byte[]? rotatedToken,
+        out ClientCryptoState? rollbackTo)
+    {
+        seed = 0;
+        rotatedToken = null;
+        rollbackTo = null;
+        var active = _activeCrypto;
+
+        if (PixiuSecurityPrimitives.TryReadReconnectResponseKeyEpoch(span, out var gatewayEpoch))
+        {
+            var previous = _previousCrypto;
+            ClientCryptoState? selected = null;
+            if (active.Key.Length == AesGcmPacketCipher.KeyBytes && active.Epoch == gatewayEpoch)
+            {
+                selected = active;
+            }
+            else if (previous.Key.Length == AesGcmPacketCipher.KeyBytes && previous.Epoch == gatewayEpoch)
+            {
+                // 客户端已切换至新代际但 RekeyAck 未抵达网关即断线：网关暂存的仍是旧代际密钥
+                selected = previous;
+            }
+
+            if (selected is null ||
+                !PixiuSecurityPrimitives.TryOpenReconnectResponse(selected.Key, selected.Seed, RoleId, span, out seed, out var token))
+            {
+                seed = 0;
+                return false;
+            }
+
+            rotatedToken = token;
+            rollbackTo = ReferenceEquals(selected, active) ? null : selected;
+            return true;
+        }
+
+        // 无 8B 密钥确认标签的 25B 应答无法区分“真正的旧版应答”与“37B 应答被截断/状态降级”，
+        // 而 ReconnectRes 为明文控制帧，攻击者可任意改 status/长度。AEAD 会话必须 fail-closed。
+        seed = 0;
+        return false;
+    }
+
     private void EnsureHasReconnectToken()
     {
         if (RoleId <= 0 || ReconnectToken.Length < 16)
@@ -477,16 +677,40 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
         ReconnectToken.AsSpan(0, 16).CopyTo(req.AsSpan(8, 16));
 
         var tcs = new TaskCompletionSource<ClientAuthResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pendingReconnect = tcs;
-        using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
-
-        await SendAsync(GatewayProtoIds.ReconnectReq, req, ct).ConfigureAwait(false);
-        var res = await tcs.Task.ConfigureAwait(false);
-        if (res.Success)
+        if (Interlocked.CompareExchange(ref _pendingReconnect, tcs, null) is not null)
         {
-            StartHeartbeatLoopIfEnabled();
+            throw new InvalidOperationException("Another reconnect handshake is already in flight.");
         }
-        return res;
+
+        var timeout = _options.DefaultRequestTimeout > TimeSpan.Zero ? _options.DefaultRequestTimeout : TimeSpan.FromSeconds(10);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(timeout);
+        using var reg = timeoutCts.Token.Register(() =>
+        {
+            if (ct.IsCancellationRequested)
+            {
+                tcs.TrySetCanceled(ct);
+            }
+            else
+            {
+                tcs.TrySetException(new TimeoutException($"Reconnect handshake timed out after {timeout.TotalMilliseconds:F0} ms."));
+            }
+        });
+
+        try
+        {
+            await SendAsync(GatewayProtoIds.ReconnectReq, req, timeoutCts.Token).ConfigureAwait(false);
+            var res = await tcs.Task.ConfigureAwait(false);
+            if (res.Success)
+            {
+                StartHeartbeatLoopIfEnabled();
+            }
+            return res;
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _pendingReconnect, null, tcs);
+        }
     }
 
     private void StartReceivePipeline()
@@ -528,6 +752,7 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
         var filter = _options.Protocol.FrameCodec.CreateDecoder(_options.Protocol, PacketDirection.ServerToClient);
         filter.Context = this;
 
+        Exception? disconnectError = null;
         try
         {
             var reader = pipe.Reader;
@@ -564,17 +789,31 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
                 if (readResult.IsCompleted) break;
             }
         }
-        catch
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // 对端断开或取消
+            // 本地主动断开取消
+        }
+        catch (Exception ex)
+        {
+            disconnectError = ex;
         }
         finally
         {
+            _transportClosed = true;
             await pipe.Reader.CompleteAsync().ConfigureAwait(false);
             try { await fillTask.ConfigureAwait(false); } catch { }
-            _pendingAuth?.TrySetResult(new ClientAuthResult(false, 0, 0, []));
-            _pendingReconnect?.TrySetResult(new ClientAuthResult(false, RoleId, 0, ReconnectToken));
-            FailAllPendingRequests(new IOException("Client transport disconnected before pending response arrived."));
+            Interlocked.Exchange(ref _pendingAuth, null)?.TrySetResult(new ClientAuthResult(false, 0, 0, []));
+            Interlocked.Exchange(ref _pendingReconnect, null)?.TrySetResult(new ClientAuthResult(false, RoleId, 0, ReconnectToken));
+            FailAllPendingRequests(disconnectError ?? new IOException("Client transport disconnected before pending response arrived."));
+            NotifyDisconnectedOnce(disconnectError);
+        }
+    }
+
+    private void NotifyDisconnectedOnce(Exception? error)
+    {
+        if (Interlocked.Exchange(ref _disconnectNotified, 1) == 0)
+        {
+            try { Disconnected?.Invoke(error); } catch { }
         }
     }
 
@@ -642,6 +881,7 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
                     var seed = span.Length >= 13 ? BinaryPrimitives.ReadUInt32BigEndian(span.Slice(9, 4)) : 0;
                     var token = span.Length >= 29 ? span.Slice(13, 16).ToArray() : [];
 
+                    byte[]? derivedKey32 = null;
                     if (ok &&
                         span.Length >= 29 + PixiuSecurityPrimitives.P256PublicKeyBytes &&
                         _pendingAuthEcdh is { } clientEcdh &&
@@ -653,7 +893,7 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
                             clientPub64,
                             serverPub64,
                             roleId,
-                            out var derivedKey32,
+                            out derivedKey32,
                             out var derivedSeed,
                             out var tokenMask16);
 
@@ -662,14 +902,15 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
                             token[i] ^= tokenMask16[i];
                         }
 
-                        _sessionKey = derivedKey32;
                         seed = derivedSeed;
                     }
 
                     if (ok)
                     {
                         RoleId = roleId;
-                        CryptoSeed = seed;
+                        var effectiveKey = derivedKey32 ?? _activeCrypto.Key;
+                        _previousCrypto = ClientCryptoState.Empty;
+                        _activeCrypto = new ClientCryptoState(effectiveKey, seed, 1u);
                         ReconnectToken = token;
                     }
 
@@ -680,17 +921,54 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
 
                 case GatewayProtoIds.ReconnectRes:
                 {
-                    var ok = span.Length >= 9 && span[0] == 1;
+                    var statusByte = span.Length >= 1 ? span[0] : (byte)0;
+                    var aeadActive = _activeCrypto.Key.Length == AesGcmPacketCipher.KeyBytes;
+                    // AEAD 会话只接受带密钥确认标签的 37B 应答；明文 status=1 仅允许非 AEAD 兼容路径。
+                    var ok = statusByte == 2
+                        ? span.Length >= PixiuSecurityPrimitives.ReconnectResponseSealedBytes
+                        : statusByte == 1 && !aeadActive && span.Length >= PixiuSecurityPrimitives.ReconnectResponseLegacyBytes;
                     var ver = span.Length >= 5 ? BinaryPrimitives.ReadInt32BigEndian(span.Slice(1, 4)) : 0;
-                    var seed = span.Length >= 9 ? BinaryPrimitives.ReadUInt32BigEndian(span.Slice(5, 4)) : 0;
+                    uint seed = 0;
+                    byte[]? rotatedToken = null;
+                    ClientCryptoState? rollbackTo = null;
+                    if (ok)
+                    {
+                        if (statusByte == 2)
+                        {
+                            // AEAD 掩码应答：密钥代际无法匹配或密钥确认标签校验失败时直接判定重连失败，绝不采纳乱码种子/令牌
+                            ok = TryOpenMaskedReconnectResponse(span, ver, out seed, out rotatedToken, out rollbackTo);
+                        }
+                        else
+                        {
+                            seed = BinaryPrimitives.ReadUInt32BigEndian(span.Slice(5, 4));
+                            if (span.Length >= 25)
+                            {
+                                rotatedToken = span.Slice(9, 16).ToArray();
+                            }
+                        }
+                    }
+
                     _reconnectingPlainHandshake = false;
                     if (ok)
                     {
                         RouteVersion = ver;
-                        CryptoSeed = seed;
-                        if (span.Length >= 25)
+                        if (rollbackTo is not null)
                         {
-                            ReconnectToken = span.Slice(9, 16).ToArray();
+                            // 网关仍停留在 Rekey 前的旧代际：回滚至旧密钥，并恢复 Rekey 前保存的出站序号游标。
+                            // 绝不能在旧密钥下从 1 重新计数：既会复用 AES-GCM Nonce，也会被网关恢复的防重放窗口拒绝
+                            _activeCrypto = rollbackTo;
+                            Volatile.Write(ref _messageSeq, Volatile.Read(ref _previousMessageSeq));
+                        }
+                        else if (statusByte != 2 || span.Length < PixiuSecurityPrimitives.ReconnectResponseSealedBytes)
+                        {
+                            CryptoSeed = seed;
+                        }
+
+                        // 重连成功后双方已对齐到同一代际密钥，清空过渡期旧密钥状态
+                        _previousCrypto = ClientCryptoState.Empty;
+                        if (rotatedToken is not null)
+                        {
+                            ReconnectToken = rotatedToken;
                         }
                     }
 
@@ -734,6 +1012,17 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
                     return;
                 }
 
+                case GatewayProtoIds.RekeyNotify:
+                {
+                    if (span.Length >= 4 + PixiuSecurityPrimitives.RekeySaltBytes)
+                    {
+                        var nextEpoch = BinaryPrimitives.ReadUInt32BigEndian(span[..4]);
+                        var salt16 = span.Slice(4, PixiuSecurityPrimitives.RekeySaltBytes).ToArray();
+                        _ = Task.Run(() => CompleteClientRekeyAsync(nextEpoch, salt16));
+                    }
+                    return;
+                }
+
                 default:
                 {
                     var inbound = new ClientInboundPacket(pkt.ProtoId, pkt.MessageId, pkt.PayloadSpan.ToArray());
@@ -760,8 +1049,91 @@ public sealed class PixiuGameClient : ISessionCryptoContext, IAsyncDisposable
         }
     }
 
+    private async Task CompleteClientRekeyAsync(uint nextEpoch, byte[] rekeySalt16)
+    {
+        var ct = _connCts?.Token ?? CancellationToken.None;
+        if (!IsConnected || ct.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var rekeyed = false;
+        byte[]? rented = null;
+        try
+        {
+            await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var cur = _activeCrypto;
+                if (!IsConnected || nextEpoch <= cur.Epoch || cur.Key.Length != AesGcmPacketCipher.KeyBytes)
+                {
+                    return;
+                }
+
+                PixiuSecurityPrimitives.DeriveRekeySessionMaterial(
+                    cur.Key,
+                    cur.Seed,
+                    nextEpoch,
+                    rekeySalt16,
+                    RoleId,
+                    out var nextKey,
+                    out var nextSeed);
+
+                // 先保留旧代际密钥到 _previousCrypto，再原子切换到新代际 _activeCrypto，确保接收循环在过渡窗口零丢包；
+                // 同时保存旧代际出站序号游标，以便 RekeyAck 未送达即断线重连时安全回滚到旧密钥而不复用 Nonce
+                Volatile.Write(ref _primaryPacketsSinceRekey, 0);
+                Volatile.Write(ref _previousMessageSeq, Volatile.Read(ref _messageSeq));
+                _previousCrypto = cur;
+                _activeCrypto = new ClientCryptoState(nextKey, nextSeed, nextEpoch);
+                Volatile.Write(ref _messageSeq, 1u);
+
+                var ackPayload = new byte[4];
+                BinaryPrimitives.WriteUInt32BigEndian(ackPayload, nextEpoch);
+
+                var len = _options.Protocol.FrameCodec.EncodeSinglePooled(
+                    GatewayProtoIds.RekeyAck,
+                    1u,
+                    ackPayload,
+                    nextSeed,
+                    _options.Protocol,
+                    out rented,
+                    nextKey);
+
+                if (_tcpStream is not null)
+                {
+                    await _tcpStream.WriteAsync(rented.AsMemory(0, len), ct).ConfigureAwait(false);
+                }
+                else if (_webSocket is not null)
+                {
+                    await _webSocket.SendAsync(rented.AsMemory(0, len), WebSocketMessageType.Binary, endOfMessage: true, ct)
+                        .ConfigureAwait(false);
+                }
+
+                rekeyed = true;
+            }
+            finally
+            {
+                if (rented is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+                _sendLock.Release();
+            }
+        }
+        catch
+        {
+            // 传输已关闭或取消
+        }
+
+        if (rekeyed)
+        {
+            SessionRekeyed?.Invoke(nextEpoch);
+        }
+    }
+
     private async Task DisconnectTransportOnlyAsync()
     {
+        _transportClosed = true;
         var cts = Interlocked.Exchange(ref _connCts, null);
         if (cts is not null)
         {

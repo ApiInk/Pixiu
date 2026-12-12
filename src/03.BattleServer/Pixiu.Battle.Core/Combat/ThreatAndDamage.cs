@@ -171,7 +171,8 @@ public sealed class ThreatTable
             return topKey;
         }
 
-        var threshold = (long)(currentThreat * MathF.Max(1.0f, switchHysteresisRatio));
+        // 用 double 承载大仇恨值与倍率乘积，避免 long→float 丢失低位导致滞回阈值偏移。
+        var threshold = (long)Math.Ceiling(currentThreat * (double)MathF.Max(1.0f, switchHysteresisRatio));
         return topThreat > threshold ? topKey : currentTarget;
     }
 
@@ -362,18 +363,41 @@ public interface IBattleEventSink
 public sealed class RingBufferBattleEventSink : IBattleEventSink
 {
     private readonly BattleSettlementEvent[] _ring;
+    private readonly Action<long>? _onOverflow;
     private long _totalEmitted;
+    private long _overwrittenCount;
+    private long _lastOverflowNotifyTicks;
+    private long _overflowNotifications;
+    private long _overflowCallbackFaults;
+
+    /// <summary>溢出告警回调按时间节流的最小间隔（毫秒）；在此间隔内仅当累计覆盖数到达 2 的幂次时才会额外回调。</summary>
+    public const int OverflowNotifyIntervalMs = 1000;
 
     /// <summary>获取自初始化以来累计接收到的事件总数。</summary>
     public long TotalEmitted => Volatile.Read(ref _totalEmitted);
 
+    /// <summary>获取因环形容量满而覆盖最旧槽位的事件累计条数（非零表示内存缓冲已发生覆盖丢弃，生产环境应接入 <c>IWalOutbox</c>）。</summary>
+    public long OverwrittenCount => Volatile.Read(ref _overwrittenCount);
+
+    /// <summary>获取实际触发溢出告警回调的累计次数（经节流后，远小于 <see cref="OverwrittenCount"/>）。</summary>
+    public long OverflowNotifications => Volatile.Read(ref _overflowNotifications);
+
+    /// <summary>获取溢出告警回调自身抛出并被隔离吞掉的异常累计次数。</summary>
+    public long OverflowCallbackFaults => Volatile.Read(ref _overflowCallbackFaults);
+
     /// <summary>
-    /// 初始化内存环形事件接收器。
+    /// 初始化内存环形事件接收器（仅用于基准/开发/本地排空；生产资产结算请接入 <c>IWalOutbox</c> + <c>WalOutboxRelay</c>）。
     /// </summary>
     /// <param name="capacity">环形缓冲区容量（最小为 16），超出容量后新事件会覆盖最旧槽位。</param>
-    public RingBufferBattleEventSink(int capacity = 4096)
+    /// <param name="onOverflow">
+    /// 可选的覆盖告警回调，参数为累计已覆盖条数。回调经过节流：首次溢出、累计覆盖数到达 2 的幂次（1、2、4、8…）时，
+    /// 或距上次回调已超过 <see cref="OverflowNotifyIntervalMs"/> 毫秒时才会触发；回调抛出的异常会被隔离并计入 <see cref="OverflowCallbackFaults"/>，
+    /// 绝不会从 <see cref="Emit"/> 向外传播。<see cref="OverwrittenCount"/> 始终精确计数。
+    /// </param>
+    public RingBufferBattleEventSink(int capacity = 4096, Action<long>? onOverflow = null)
     {
         _ring = new BattleSettlementEvent[Math.Max(16, capacity)];
+        _onOverflow = onOverflow;
     }
 
     /// <inheritdoc />
@@ -381,6 +405,48 @@ public sealed class RingBufferBattleEventSink : IBattleEventSink
     {
         var idx = Interlocked.Increment(ref _totalEmitted) - 1;
         _ring[idx % _ring.Length] = evt;
+        if (idx >= _ring.Length)
+        {
+            var overwritten = Interlocked.Increment(ref _overwrittenCount);
+            if (_onOverflow is not null)
+            {
+                MaybeNotifyOverflow(overwritten);
+            }
+        }
+    }
+
+    private void MaybeNotifyOverflow(long overwritten)
+    {
+        var now = Environment.TickCount64;
+        var last = Volatile.Read(ref _lastOverflowNotifyTicks);
+        var isPowerOfTwo = (overwritten & (overwritten - 1)) == 0;
+        var intervalElapsed = now - last >= OverflowNotifyIntervalMs;
+        if (!isPowerOfTwo && !intervalElapsed)
+        {
+            return;
+        }
+
+        // 时间窗口触发时使用 CAS 抢占，避免多线程并发 Emit 在同一窗口内重复回调
+        if (!isPowerOfTwo && Interlocked.CompareExchange(ref _lastOverflowNotifyTicks, now, last) != last)
+        {
+            return;
+        }
+
+        if (isPowerOfTwo)
+        {
+            Volatile.Write(ref _lastOverflowNotifyTicks, now);
+        }
+
+        Interlocked.Increment(ref _overflowNotifications);
+        try
+        {
+            _onOverflow!.Invoke(overwritten);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // 告警回调属于旁路观测逻辑，其异常绝不允许中断战斗结算事件写入
+            Interlocked.Increment(ref _overflowCallbackFaults);
+        }
     }
 
     /// <summary>

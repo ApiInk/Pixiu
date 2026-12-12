@@ -29,6 +29,12 @@ public enum HandoffOutcome : byte
     /// 第 4 阶段失败：网关路由 CAS 版本围栏冲突或路由切换 RPC 失败，已清理目标预建实体并回滚源节点，杜绝双节点克隆。
     /// </summary>
     RouteSwitchConflict = 4,
+
+    /// <summary>
+    /// 第 4 阶段提交点 RPC 超时/取消：CAS 是否已生效无法确定，因此既不清理目标实体也不解冻源节点；
+    /// 调用方必须通过权威目录查询实际路由后再决定补偿动作，禁止盲目回滚。
+    /// </summary>
+    CommitIndeterminate = 5,
 }
 
 /// <summary>
@@ -95,6 +101,16 @@ public interface IGatewayRouteSwitcher
         string targetSceneKey,
         int expectedRouteVersion,
         CancellationToken ct);
+}
+
+/// <summary>
+/// 可选能力：提交点 RPC 超时后查询权威 RouteVersion，用于区分“CAS 未发生”与“CAS 已发生但响应丢失”。
+/// </summary>
+/// <remarks>默认返回 <see langword="null"/>（该实现不提供查询能力），协调器按既有失败补偿路径处理；仅当查询返回大于预期版本的权威值时报告不确定结果。</remarks>
+public interface ISceneRouteVersionProbe
+{
+    ValueTask<int?> TryGetCurrentRouteVersionAsync(long roleId, CancellationToken ct = default) =>
+        ValueTask.FromResult<int?>(null);
 }
 
 /// <summary>
@@ -226,9 +242,32 @@ public sealed class SceneHandoffCoordinator
             appliedVersion = await _routeSwitcher.TrySwitchRouteAsync(
                 roleId, targetNodeId, targetSceneId, targetSceneKey, expectedRouteVersion, ct).ConfigureAwait(false);
         }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            // RPC 超时/取消并不代表 CAS 未发生：查询权威版本后才能决定是否补偿。
+            int? currentVersion = null;
+            if (_routeSwitcher is ISceneRouteVersionProbe probe)
+            {
+                currentVersion = await probe.TryGetCurrentRouteVersionAsync(roleId, ct).ConfigureAwait(false);
+            }
+
+            if (currentVersion is { } observedVersion && observedVersion > expectedRouteVersion)
+            {
+                // 已确认 CAS 生效：保持双方现场不变，由调用方查询权威路由后收口。
+                return new SceneHandoffResult(
+                    HandoffOutcome.CommitIndeterminate,
+                    expectedRouteVersion,
+                    $"Commit point outcome indeterminate: {ex.Message}");
+            }
+
+            // 已确认 CAS 未发生：按原有补偿路径清理目标并解冻源。
+            await SafeCommitDepartureAsync(targetNodeId, targetSceneId, roleId).ConfigureAwait(false);
+            await SafeRollbackFreezeAsync(sourceNodeId, sourceSceneId, roleId).ConfigureAwait(false);
+            return new SceneHandoffResult(HandoffOutcome.RouteSwitchConflict, expectedRouteVersion, ex.Message);
+        }
         catch (Exception ex)
         {
-            // 提交点未达成（抛异常）：必须先清理目标节点已准入的预建实体，再解冻源节点，防止产生双节点克隆实体
+            // 明确的 RPC 失败（非超时）才视为提交点未达成。
             await SafeCommitDepartureAsync(targetNodeId, targetSceneId, roleId).ConfigureAwait(false);
             await SafeRollbackFreezeAsync(sourceNodeId, sourceSceneId, roleId).ConfigureAwait(false);
             return new SceneHandoffResult(HandoffOutcome.RouteSwitchConflict, expectedRouteVersion, ex.Message);

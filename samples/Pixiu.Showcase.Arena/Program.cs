@@ -77,7 +77,7 @@ var displayHost = bindIp == "0.0.0.0" ? "localhost" : bindIp;
 
 Console.WriteLine();
 Console.WriteLine("==========================================================================");
-Console.WriteLine("  PIXIU (貔貅) 1.3.0 — 30 秒实时可视化竞技场 Showcase（内置 /demo 托管）");
+Console.WriteLine("  PIXIU (貔貅) 1.3.2 — 30 秒实时可视化竞技场 Showcase（内置 /demo 托管）");
 Console.WriteLine("==========================================================================");
 Console.WriteLine($"  ▶ 浏览器打开 Demo  : http://{displayHost}:{boundHttpPort}/demo");
 Console.WriteLine($"  ▶ 实时监控快照 API : http://{displayHost}:{boundHttpPort}/api/metrics/snapshot");

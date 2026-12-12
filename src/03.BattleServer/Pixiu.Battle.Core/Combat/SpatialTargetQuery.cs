@@ -488,7 +488,8 @@ public static class SpatialTargetQuery
         if (filter.Relation is TargetRelation.FriendlyIncludeSelf or TargetRelation.AllIncludingSelf &&
             filter.Caster.Kind != EntityKind.Unknown &&
             aoi.TryGetPosition(filter.Caster, out var cx, out var cy, out var casterHidden) &&
-            casterHidden)
+            casterHidden &&
+            visitor.Count < output.Length)
         {
             visitor.TryAcceptCandidate(filter.Caster, cx, cy);
         }

@@ -744,9 +744,13 @@ public sealed class AbilityTimelineRunner
 
         if (definition.CooldownTiming == CooldownCommitTiming.OnCastStart)
         {
-            if (definition.CooldownMs > 0)
+            if (definition.CooldownMs > 0 &&
+                !cooldowns.TryConsumeCharge(cdKey, nowMs, definition.CooldownMs, definition.MaxCharges))
             {
-                cooldowns.TryConsumeCharge(cdKey, nowMs, definition.CooldownMs, definition.MaxCharges);
+                // 抢占/重入可能已消耗共享冷却键；扣费失败必须撤销本次施法，绝不免费释放。
+                ClearState();
+                callbacks?.OnCastCompleted(BuildSnapshot(nowMs), recoveryCanceled: true);
+                return CastRejectReason.OnCooldown;
             }
             _cooldownCommitted = true;
         }

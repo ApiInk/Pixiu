@@ -193,7 +193,7 @@ public sealed class GatewayOptions
     /// <summary>内嵌监控 HTTP 监听端口（小于 0 表示禁用；0 表示由系统分配临时端口；生产环境可设为如 15000）。</summary>
     public int MonitoringHttpPort { get; set; } = -1;
 
-    /// <summary>内嵌监控 HTTP 服务绑定的监听 IP 地址（默认 <c>"127.0.0.1"</c>）。</summary>
+    /// <summary>内嵌监控 HTTP 服务绑定的监听 IP 地址（默认 <c>"127.0.0.1"</c>；空白、<c>"*"</c>、<c>"0.0.0.0"</c>、<c>"Any"</c> 均表示监听全部网卡）。</summary>
     public string MonitoringHttpIp { get; set; } = "127.0.0.1";
 
     /// <summary>监控指标环形历史缓冲保留时长（秒，默认 300 秒）。</summary>
@@ -209,8 +209,18 @@ public sealed class GatewayOptions
     /// </summary>
     public bool AllowInsecureDevAuth { get; set; }
 
-    /// <summary>是否为已鉴权且带非零序列号（MessageId）的上行包启用 64 位滑动窗口防重放校验。</summary>
+    /// <summary>是否为已鉴权且带非零序列号（MessageId）的上行包启用 64 位滑动窗口防重放校验（注意：只要会话启用了 AEAD 加密，网关将自动强制执行防重放校验与客户端 31 位序号隔离）。</summary>
     public bool EnableAntiReplay { get; set; }
+
+    /// <summary>
+    /// 启用 AEAD 会话加密时触发自动透明 Rekey（<see cref="GatewayProtoIds.RekeyNotify"/>）的双向序列号高水位阈值（默认 <c>0x7000_0000</c> ≈ 18.7 亿包，预留超 2.68 亿包轮换余量；设为 0 表示禁用自动水位触发，但仍保留硬上限熔断）。
+    /// </summary>
+    public uint AeadRekeyThreshold { get; set; } = 0x7000_0000u;
+
+    /// <summary>
+    /// 启用 AEAD 会话加密时的硬序列号围栏上限（默认 <c>0x7FFF_FFF0</c>）；若对端拒绝或未能及时完成 Rekey 导致单向计数触及此上限，网关立即拒绝继续加密并强制断连，从数学上杜绝 32 位序号回绕复用 Nonce。
+    /// </summary>
+    public uint AeadHardSequenceLimit { get; set; } = 0x7FFF_FFF0u;
 
     /// <summary>单会话可持续上行包速率上限（QPS；0 表示不限流，便于微基准压测）。</summary>
     public double MaxPacketsPerSecPerSession { get; set; }
@@ -360,9 +370,12 @@ public sealed class GatewayMetrics
     private long _rateLimitedDropped;
     private long _replayDropped;
     private long _sessionResumes;
+    private long _sessionRekeys;
+    private long _sequenceFenceCloses;
     private long _loginQueueAdmitted;
     private long _loginQueueRejectedFull;
     private long _loginQueueCancelled;
+    private long _explicitMessageIdReassigned;
 
     /// <summary>在网关本地直接处理的控制协议包累计数量。</summary>
     public long LocalHandled => Volatile.Read(ref _localHandled);
@@ -394,6 +407,12 @@ public sealed class GatewayMetrics
     /// <summary>在断线宽限期内通过重连令牌成功恢复会话的累计次数。</summary>
     public long SessionResumes => Volatile.Read(ref _sessionResumes);
 
+    /// <summary>成功完成 AEAD 会话透明密钥轮换（Rekey）的累计次数。</summary>
+    public long SessionRekeys => Volatile.Read(ref _sessionRekeys);
+
+    /// <summary>因触及 AEAD 序列号硬上限熔断围栏而被强制关闭防回绕的会话累计次数。</summary>
+    public long SequenceFenceCloses => Volatile.Read(ref _sequenceFenceCloses);
+
     /// <summary>经由登录排队队列平滑放行进服的累计人数。</summary>
     public long LoginQueueAdmitted => Volatile.Read(ref _loginQueueAdmitted);
 
@@ -402,6 +421,12 @@ public sealed class GatewayMetrics
 
     /// <summary>在排队期间主动取消或断线离开队列的累计人数。</summary>
     public long LoginQueueCancelled => Volatile.Read(ref _loginQueueCancelled);
+
+    /// <summary>
+    /// AEAD 模式下业务层以显式 messageId 下发时，因侵占服务端推送域（Bit 31）或与同一密钥下最近已用的 <c>(ProtoId, MessageId)</c> 重复，
+    /// 而被网关自动改派为新服务端推送序号（防 AES-GCM Nonce 复用）的累计次数。
+    /// </summary>
+    public long ExplicitMessageIdReassigned => Volatile.Read(ref _explicitMessageIdReassigned);
 
     internal void OnLocalHandled() => Interlocked.Increment(ref _localHandled);
     internal void OnBattleForwarded() => Interlocked.Increment(ref _battleForwarded);
@@ -413,7 +438,10 @@ public sealed class GatewayMetrics
     internal void OnRateLimited() => Interlocked.Increment(ref _rateLimitedDropped);
     internal void OnReplayDropped() => Interlocked.Increment(ref _replayDropped);
     internal void OnSessionResumed() => Interlocked.Increment(ref _sessionResumes);
+    internal void OnSessionRekeyed() => Interlocked.Increment(ref _sessionRekeys);
+    internal void OnSequenceFenceClosed() => Interlocked.Increment(ref _sequenceFenceCloses);
     internal void OnLoginQueueAdmitted() => Interlocked.Increment(ref _loginQueueAdmitted);
     internal void OnLoginQueueRejectedFull() => Interlocked.Increment(ref _loginQueueRejectedFull);
     internal void OnLoginQueueCancelled() => Interlocked.Increment(ref _loginQueueCancelled);
+    internal void OnExplicitMessageIdReassigned() => Interlocked.Increment(ref _explicitMessageIdReassigned);
 }

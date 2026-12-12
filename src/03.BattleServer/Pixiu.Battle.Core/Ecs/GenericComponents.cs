@@ -15,6 +15,11 @@ public static class SimProtoIds
     public const ushort EntityMoveSnapshot = BattleProtoIds.PlayerMoveBroadcast;      // 13002
     /// <summary>实体停止移动位置快照下行通知协议号（13003）。</summary>
     public const ushort EntityStopSnapshot = 13003;
+    /// <summary>
+    /// 服务端权威位置纠正通知协议号（13004，v1.3.2 新增）：当反外挂校验拒绝客户端上报的位移时，以 Tier-1 状态帧单独下发给移动者本人，
+    /// 载荷布局与 <see cref="EntityMoveSnapshot"/> 相同（大端序 <c>[kind:1][id:8][x:4][y:4][heading:4]</c>，共 21 字节），客户端收到后应立即拉回到该坐标。
+    /// </summary>
+    public const ushort EntityPositionCorrectNotify = 13004;
     /// <summary>客户端请求释放技能协议号（13010）。</summary>
     public const ushort PlayerSkillCastReq = BattleProtoIds.PlayerSkillCastReq;       // 13010
     /// <summary>实体释放技能广播通知协议号（13011）。</summary>

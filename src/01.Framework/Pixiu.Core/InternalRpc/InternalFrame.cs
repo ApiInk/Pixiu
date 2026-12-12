@@ -431,3 +431,44 @@ public static class InternalFrameCodec
         return true;
     }
 }
+
+/// <summary>
+/// 业务自定义内部控制面 RPC 请求上下文（用于 <c>BattleNodeServer</c> / <c>OuterIngressServer</c> 复用既有 <c>InternalRpc</c> 长连接）。
+/// </summary>
+/// <param name="PeerNodeId">发起调用的对端节点标识（例如网关 ID 或外围 Silo ID）。</param>
+/// <param name="RpcId">自定义控制面 RPC 编号（Battle 节点 <c>&gt;= 101</c>，Outer Silo <c>&gt;= 1000</c>）。</param>
+/// <param name="RoleId">关联的角色 ID（无特定角色时为 0）。</param>
+/// <param name="SceneId">关联的场景实例 ID（无特定场景时为 0）。</param>
+/// <param name="Payload">独立拥有的请求二进制载荷（可安全跨异步边界持有）。</param>
+/// <param name="TraceId">透传的 64 位分布式链路追踪 ID（未启用时为 0）。</param>
+public readonly record struct CustomInternalRpcRequest(
+    string PeerNodeId,
+    ushort RpcId,
+    long RoleId,
+    long SceneId,
+    ReadOnlyMemory<byte> Payload,
+    long TraceId = 0);
+
+/// <summary>
+/// 业务自定义内部控制面 RPC 响应结果（映射为 <c>InternalFrameKind.RpcResponse</c> 的 <c>Flags=1/0</c> 与二进制载荷）。
+/// </summary>
+/// <param name="Success">处理是否成功（<see langword="true"/> 对应线上 <c>Flags = 1</c>，<see langword="false"/> 对应 <c>Flags = 0</c>）。</param>
+/// <param name="Payload">可选的二进制响应载荷。</param>
+public readonly record struct CustomInternalRpcResult(bool Success, ReadOnlyMemory<byte> Payload = default)
+{
+    /// <summary>构造成功响应。</summary>
+    public static CustomInternalRpcResult Ok(ReadOnlyMemory<byte> payload = default) => new(true, payload);
+
+    /// <summary>构造失败响应。</summary>
+    public static CustomInternalRpcResult Fail(ReadOnlyMemory<byte> payload = default) => new(false, payload);
+}
+
+/// <summary>
+/// 零反射、NativeAOT 友好的业务自定义内部控制面 RPC 处理委托。
+/// </summary>
+/// <param name="request">解码后的自定义 RPC 请求上下文。</param>
+/// <param name="ct">取消令牌。</param>
+/// <returns>异步返回 <see cref="CustomInternalRpcResult"/>。</returns>
+public delegate ValueTask<CustomInternalRpcResult> CustomInternalRpcHandler(
+    CustomInternalRpcRequest request,
+    CancellationToken ct);

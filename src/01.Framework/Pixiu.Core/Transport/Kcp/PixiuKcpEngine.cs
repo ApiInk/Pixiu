@@ -218,6 +218,7 @@ public sealed class PixiuKcpEngine : IDisposable
 
     private AckRecord[] _ackList = new AckRecord[16];
     private int _ackCount;
+    private long _pendingSendBytes;
     private bool _disposed;
 
     /// <summary>获取当前会话的 32 位 KCP 会话标识（Conversation ID）。</summary>
@@ -241,6 +242,9 @@ public sealed class PixiuKcpEngine : IDisposable
 
     /// <summary>获取当前尚未确认（发送队列 + 在途窗口）的总分段数。</summary>
     public int UnacknowledgedPacketCount => _txQueue.Count + _inFlightCount;
+
+    /// <summary>获取当前尚未确认（发送队列 + 在途窗口）的应用层载荷总字节数（不含 24 字节包头）。</summary>
+    public long PendingSendBytes => _pendingSendBytes;
 
     /// <summary>获取当前平滑估算的往返时延 SRTT（毫秒）。</summary>
     public int SmoothedRttMs => _srtt;
@@ -439,6 +443,7 @@ public sealed class PixiuKcpEngine : IDisposable
 
             if (offset >= payload.Length)
             {
+                _pendingSendBytes += payload.Length;
                 return 0;
             }
         }
@@ -474,6 +479,7 @@ public sealed class PixiuKcpEngine : IDisposable
             offset += chunkLen;
         }
 
+        _pendingSendBytes += payload.Length;
         return 0;
     }
 
@@ -556,10 +562,22 @@ public sealed class PixiuKcpEngine : IDisposable
 
         if (_streamMode)
         {
-            while (_rxQueue.Count > 0 && copied < destination.Length)
+            while (_rxQueue.Count > 0)
             {
                 ref var head = ref _rxQueue.PeekHeadRef();
                 var avail = head.Length - head.ReadOffset;
+                if (avail <= 0)
+                {
+                    var emptyDone = _rxQueue.Dequeue();
+                    emptyDone.ReleasePayload();
+                    continue;
+                }
+
+                if (copied >= destination.Length)
+                {
+                    break;
+                }
+
                 var take = Math.Min(avail, destination.Length - copied);
                 if (take > 0 && head.PooledPayload is not null)
                 {
@@ -1100,6 +1118,7 @@ public sealed class PixiuKcpEngine : IDisposable
 
         _inFlightCount = 0;
         _ackCount = 0;
+        _pendingSendBytes = 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1152,6 +1171,7 @@ public sealed class PixiuKcpEngine : IDisposable
             ref var slot = ref _txSlots[(int)(_sndUna & (uint)_txMask)];
             if (slot.Occupied)
             {
+                _pendingSendBytes -= slot.Length;
                 slot.ReleasePayload();
                 _inFlightCount--;
             }
@@ -1171,6 +1191,7 @@ public sealed class PixiuKcpEngine : IDisposable
         ref var slot = ref _txSlots[(int)(sn & (uint)_txMask)];
         if (slot.Occupied)
         {
+            _pendingSendBytes -= slot.Length;
             slot.ReleasePayload();
             _inFlightCount--;
             if (sn == _sndUna)

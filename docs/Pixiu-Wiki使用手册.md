@@ -3,7 +3,7 @@
 [English Wiki](Pixiu-Wiki.en.md) | **简体中文 Wiki** | [返回首页](../README.zh-CN.md)
 
 > **核心定位**：**高吞吐 NativeAOT 实时网络与战斗热路径**（四协议网关、自研零 GC `PixiuKcpEngine`、全观察者双环迟滞 AOI、GAS-Lite 技能管线）· **分级持久性与数据库本地事务精确一次资产安全**（无缓冲 `IWalOutbox` + `WalDurabilityMode` 分级刷盘 + `WalOutboxRelay` 限速泵 + L1 `IdempotencyLedger` 热缓存与 **L2 `AdoNetTransactionalInbox` 数据库唯一约束本地事务闭环**）
-> **适用版本**：`1.3.0`（正式里程碑 · **`.NET 10.0` (LTS) + `.NET 11.0` 双目标框架** + 真 NativeAOT + Orleans `10.0`）
+> **适用版本**：`1.3.2`（**`.NET 10.0` (LTS) + `.NET 11.0` 双目标框架** + 真 NativeAOT + Orleans `10.0`）
 > **本地构建包源**：`./artifacts/nupkgs`（在仓库根目录执行 `dotnet pack Pixiu.slnx -c Release -o ./artifacts/nupkgs`）
 > **维护约定**：后续基座每次新增功能、修改公共 API、新增协议号或发布新版本时，**必须同步更新本 Wiki 与根目录 [CHANGELOG.md](../CHANGELOG.md)**，以确保下游业务项目与跨对话协作始终以本文档为准。
 
@@ -32,16 +32,16 @@ flowchart LR
     Client["游戏客户端\nTCP / UDP / KCP / WS(S)"] --> GW["Pixiu.Gateway.Host (NativeAOT)\n• 14B 帧头 + AEAD + 防重放\n• 开服削峰排队 LoginAdmission\n• 双通道 + MTU 合包 + 3 级 QoS\n• 300s 监控 & Prometheus"]
     GW -->|"BattlePlaneBridge\nInternalRpc (13000..15999)"| Battle["Pixiu.Battle.Host (NativeAOT)\n• Sparse-Set Lite-ECS\n• 双环迟滞 AOI + 三级因果同步\n• 通用战斗原语 + A* 寻路反作弊\n• 时间轮 + IWalOutbox"]
     GW -->|"OuterPlaneBridge\nInternalRpc (10000..12999, 16000+)"| Outer["Pixiu.Outer.Host (Orleans 10 Silo)\n• OuterIngressServer\n• ClusterDirectoryGrain\n• SessionAnchorGrain\n• SettlementConsumerGrain"]
-    Battle -->|"WAL 精确一次投递"| Outer
+    Battle -->|"WAL 至少一次可靠投递"| Outer
     Outer --> DB[("PostgreSQL / Redis")]
 ```
 
 ### 为什么采用「NativeAOT + Orleans 10」混合架构？
 - **拒绝“纯 Actor 跑高频实时战斗”的尾延迟痛点**：百人同屏 AOI 视野计算、20~60Hz 位移碰撞与海量 UDP/KCP 小包合帧占全服 95% 流量，若全部塞进大托管堆的 JIT Actor 集群，跨 Grain 序列化与 Gen2 GC 停顿极易造成战斗卡帧拉回；`Pixiu` 将**边缘网关**与**实时战斗服**彻底剥离为 **100% NativeAOT 零反射零 GC** 进程（单文件仅 4~7 MB，P99 帧率极稳）。
 - **拒绝“纯裸写状态机做复杂外围经济系统”的锁地狱**：充值入账、背包交易、拍卖行、公会与离线结算要求极高的数据一致性与研发迭代速度；交由 **Orleans 10 虚拟 Actor** 按 `RoleId` 单线程串行承载，天然杜绝并发刷资产与分布式死锁。
-- **物理零耦合桥接**：网关与战斗服**零 `Orleans.Client` NuGet 耦合**，通过 28B 多路复用 `InternalRpc` + 本地双引擎崩溃安全 `IWalOutbox` / `WalOutboxRelay` 限速投递泵实现跨平面精确一次衔接，战斗洪峰绝不拖垮账务集群，外围重启升级也绝不丢失战斗掉落。
+- **物理零耦合桥接**：网关与战斗服**零 `Orleans.Client` NuGet 耦合**，通过 28B 多路复用 `InternalRpc` + 本地双引擎崩溃安全 `IWalOutbox` / `WalOutboxRelay` 限速投递泵（At-Least-Once）配合外围单库本地事务幂等收件箱（Exactly-Once Effect）衔接，战斗洪峰绝不拖垮账务集群，外围重启升级也绝不丢失战斗掉落。
 
-### 全系 9 包矩阵（锁步正式版 `1.3.0` · 双目标框架 `net10.0` LTS + `net11.0`：Pure-AOT 懒人总包 `Pixiu` + 8 个角色子包）
+### 全系 9 包矩阵（锁步正式版 `1.3.2` · 双目标框架 `net10.0` LTS + `net11.0`：Pure-AOT 懒人总包 `Pixiu` + 8 个角色子包）
 
 新团队想最省事直接安装 **`Pixiu` 1 个包**即可开箱获得除 Orleans Silo 外全部 NativeAOT 核心能力与 `.proto` 编译期零漂移绑定工具（不想要的模块会在 `<PublishAot>true</PublishAot>` 时被自动裁剪）；微服务精细拆包或部署 Orleans 10 外围集群则按进程角色选用下方子包：
 
@@ -92,7 +92,7 @@ dotnet new install Pixiu.Templates
 
 # 方式 B：从本地源码打包产物安装
 dotnet pack Pixiu.slnx -c Release -o ./artifacts/nupkgs
-dotnet new install ./artifacts/nupkgs/Pixiu.Templates.1.3.0.nupkg
+dotnet new install ./artifacts/nupkgs/Pixiu.Templates.1.3.2.nupkg
 ```
 
 ### 2. 在新业务仓库根目录配置 `NuGet.config`（本地源离线联调时可选）
@@ -207,6 +207,8 @@ options.Transport.Listeners.Add(new ListenEndpointOptions
 | `1009` | `QueueStatusPush` | S→C | — | `[state:1B(0排队/1爆满/2取消)][pos:4B][total:4B][estWaitSec:4B]` |
 | `1010` | `QueueCancelReq` | C→S | 免 | 空载荷，主动取消排队 |
 | `1011` | `MaintenanceNoticePush` | S→C | — | `[state:1B(0正常/1维护/2排空)][countdownSec:4B][reasonUtf8...]` |
+| `1012` | `RekeyNotify` | S→C | — | `[nextKeyEpoch:4B][rekeySalt:16B]`（AEAD 模式下由 `HKDF-SHA256` 触发的无感会话密钥轮换通知） |
+| `1013` | `RekeyAck` | C→S | 需 | `[ackedKeyEpoch:4B]`（客户端切换新密钥并重置 `MessageId = 1` 后加密回执） |
 
 ### 3. 优雅停服排空、维护白名单与透明大包压缩
 - **维护白名单与优雅排空**（`GatewayServer`）：
@@ -737,7 +739,8 @@ bool maybeExists = nameBloom.MightContain("StarfireHero", ignoreCase: true);
     - `ProcessCrashSafe`（默认）：进程崩溃或 `kill -9` 强杀**零丢尾部**；整机断电可能丢失 OS 尚未落盘脏页。
     - `GroupCommit`：`WalOutboxRelay` 按批次调用 `Flush(flushToDisk: true)`，平衡高吞吐与批量级断电恢复边界。
     - `FsyncEveryWrite`：每次 `Append` 强制物理盘 `fsync`，提供单条级断电持久性（吞吐受磁盘物理 IOPS 约束）。
-  - **端到端数据库本地事务幂等入账（`AdoNetTransactionalInbox` + `AdoNetTransactionalSettlementProcessorBase`）**：
+  - **单库精确一次生效（Exactly-Once Effect）与跨库交易边界**：`IWalOutbox` + `WalOutboxRelay` 保证事件**至少一次（At-Least-Once）**投递；`AdoNetTransactionalInbox` + `AdoNetTransactionalSettlementProcessorBase` 保证**单库本地事务内**资产变更精确一次生效。注意 **`WAL + Inbox` 不等同于分布式 ACID 事务**——若玩家 A 与玩家 B 的资产分属不同数据库/分片，跨聚合原子交易仍需收口至单库事务或在业务层引入 TCC/Saga 预留与补偿机制。
+  - **端到端单库本地事务幂等入账（`AdoNetTransactionalInbox` + `AdoNetTransactionalSettlementProcessorBase`）**：
     ```csharp
     using Pixiu.Outer.Abstractions;
     using Pixiu.Persistence;
@@ -847,7 +850,7 @@ GatewayOptions gwOptions = watcher.Current.ToGatewayOptions();
 
 ## 十、基座实测性能基准速查表（完整条件披露）
 
-> 测试环境：Windows 11 专业版（`10.0.26300`）、`.NET 11.0.100`（Server GC）、Intel Core i9-14900HX（24C/32T），`1.3.0` 全仓库 **`net10.0` 与 `net11.0` 双运行时各 129/129 测试通过**，双端真 NativeAOT 发布 **0 条 `IL2xxx`/`IL3xxx` 警告、0 托管 `Host.dll` 残留**。完整原始日志与一键复现命令见 [`../benchmarks/results/win11-local-1.3.0.txt`](../benchmarks/results/win11-local-1.3.0.txt) 与 [`../benchmarks/README.md`](../benchmarks/README.md)。
+> 测试环境：Windows 11 专业版（`10.0.26300`）、`.NET 11.0.100`（Server GC）、Intel Core i9-14900HX（24C/32T），`1.3.2` 全仓库 **`net10.0` 与 `net11.0` 双运行时各 176/176 测试通过**（含纯 C# `PixiuKcpEngine` ↔ 官方原版 C `skywind3000/kcp` v1.7 `ikcp.c` 跨实现 P/Invoke 互操作及多代际 AEAD 自动 Rekey 验证），双端真 NativeAOT 发布 **0 条 `IL2xxx`/`IL3xxx` 警告、0 托管 `Host.dll` 残留**。完整原始日志与一键复现命令见 [`../benchmarks/results/win11-local-1.3.0.txt`](../benchmarks/results/win11-local-1.3.0.txt) 与 [`../benchmarks/README.md`](../benchmarks/README.md)。
 
 | 模块 / 场景 | 拓扑与加密限定条件 | 实测吞吐 / 耗时 | 窗口 GC 与精确 `B/op` |
 | :--- | :--- | :--- | :--- |

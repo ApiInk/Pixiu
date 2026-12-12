@@ -246,6 +246,15 @@ public interface IWalOutbox : IDisposable
     /// 执行 WAL 日志清理或原子压缩，回收已提交事件占用的磁盘空间并返回本次回收的字节数。
     /// </summary>
     long Compact(bool force = false);
+
+    /// <summary>
+    /// 获取最近一次扫描（打开或 <see cref="RecoverUncommitted"/>）在日志<b>中部</b>检测到并跳过的损坏记录槽位数。
+    /// </summary>
+    /// <remarks>
+    /// 与可安全截断的尾部撕裂不同，中部损坏记录之后仍存在校验通过的有效记录；实现必须跳过损坏槽位并保留其后全部有效记录（绝不截断），
+    /// 大于 0 时表示存储介质或文件曾遭破坏，应触发告警供运维排查。默认实现返回 0。
+    /// </remarks>
+    int MidFileCorruptedRecordsSkipped => 0;
 }
 
 /// <summary>
@@ -312,6 +321,31 @@ internal static class WalRecordBinaryCodec
             FileOptions.SequentialScan,
             preallocationSize: 0);
 
+    /// <summary>
+    /// 从 <paramref name="startOffset"/> 起按固定记录步长向后探测，判断损坏记录之后是否仍存在校验通过的有效记录（用于区分中部损坏与尾部撕裂）。
+    /// </summary>
+    /// <returns>找到有效记录返回 <see langword="true"/> 并输出其偏移；否则返回 <see langword="false"/> 且 <paramref name="validRecordOffset"/> 为 -1。</returns>
+    public static bool TryFindNextValidRecord(
+        SafeFileHandle handle,
+        long startOffset,
+        long fileLength,
+        Span<byte> scratch,
+        out long validRecordOffset)
+    {
+        for (var offset = startOffset; offset + RecordSize <= fileLength; offset += RecordSize)
+        {
+            if (ReadExactAt(handle, scratch, offset) == RecordSize &&
+                TryDecodeRecord(scratch, out _, out _))
+            {
+                validRecordOffset = offset;
+                return true;
+            }
+        }
+
+        validRecordOffset = -1;
+        return false;
+    }
+
     public static int ReadExactAt(SafeFileHandle handle, Span<byte> buf, long fileOffset)
     {
         var total = 0;
@@ -375,7 +409,27 @@ public sealed class FileWalOutbox : IWalOutbox
     private long _committedCount;
     private long _compactCount;
     private long _compactedBytesReclaimed;
+    private bool _hasUnrecoveredCorruptedTail;
+    private int _midFileCorruptedRecords;
     private bool _disposed;
+
+    /// <inheritdoc />
+    public int MidFileCorruptedRecordsSkipped
+    {
+        get
+        {
+            lock (_writeLock) return _midFileCorruptedRecords;
+        }
+    }
+
+    /// <summary>指示打开现有 WAL 文件时是否检测到尚未经 <see cref="RecoverUncommitted"/> 截断自愈的撕裂尾部。</summary>
+    public bool HasUnrecoveredCorruptedTail
+    {
+        get
+        {
+            lock (_writeLock) return _hasUnrecoveredCorruptedTail;
+        }
+    }
 
     /// <summary>获取当前 WAL 日志文件的完整磁盘路径。</summary>
     public string FilePath => _filePath;
@@ -458,8 +512,9 @@ public sealed class FileWalOutbox : IWalOutbox
         _writeOffset = RandomAccess.GetLength(_handle);
         if (_writeOffset > 0)
         {
-            // 启动阶段非破坏性扫描现有有效记录重建内存索引，保留潜在尾部撕裂给随后的 RecoverUncommitted 上报与截断
-            ScanCurrentFileLocked(truncateCorruptedTail: false, out _, out _);
+            // 启动阶段非破坏性扫描现有有效记录重建内存索引，标记潜在尾部撕裂要求先调用 RecoverUncommitted() 再写入
+            ScanCurrentFileLocked(truncateCorruptedTail: false, out var corruptedTail, out var validOffset);
+            _hasUnrecoveredCorruptedTail = corruptedTail > 0 || _writeOffset > validOffset;
         }
     }
 
@@ -485,6 +540,11 @@ public sealed class FileWalOutbox : IWalOutbox
         lock (_writeLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_hasUnrecoveredCorruptedTail)
+            {
+                throw new InvalidOperationException(
+                    "WAL file contains an unrecovered torn tail; call RecoverUncommitted() to truncate corrupted tail bytes before appending new records.");
+            }
             WalRecordBinaryCodec.EncodeRecord(_scratch, WalRecordBinaryCodec.TypeAppend, in rec);
             RandomAccess.Write(_handle, _scratch, _writeOffset);
             _writeOffset += RecordSize;
@@ -513,6 +573,11 @@ public sealed class FileWalOutbox : IWalOutbox
         lock (_writeLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_hasUnrecoveredCorruptedTail)
+            {
+                throw new InvalidOperationException(
+                    "WAL file contains an unrecovered torn tail; call RecoverUncommitted() before committing records.");
+            }
             var rec = new WalOutboxRecord(eventId, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             WalRecordBinaryCodec.EncodeRecord(_scratch, WalRecordBinaryCodec.TypeCommit, in rec);
             RandomAccess.Write(_handle, _scratch, _writeOffset);
@@ -558,16 +623,51 @@ public sealed class FileWalOutbox : IWalOutbox
     }
 
     /// <inheritdoc />
+    /// <exception cref="InvalidOperationException">
+    /// 当前文件存在尚未经 <see cref="RecoverUncommitted"/> 处理的撕裂尾部时拒绝压缩（防止静默丢弃数据）；
+    /// 如确需丢弃损坏尾部，请先调用 <see cref="RecoverUncommitted"/>，或显式调用 <see cref="CompactDiscardingCorruptedTail"/> 确认数据损失。
+    /// </exception>
     public long Compact(bool force = false)
     {
         lock (_writeLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_hasUnrecoveredCorruptedTail)
+            {
+                throw new InvalidOperationException(
+                    "WAL file contains an unrecovered torn tail; refusing to compact because it would silently discard data. Call RecoverUncommitted() first, or CompactDiscardingCorruptedTail() to explicitly acknowledge data loss.");
+            }
+
             if (!force && !ShouldAutoCompactLocked())
             {
                 return 0;
             }
             return CompactLocked(force);
+        }
+    }
+
+    /// <summary>
+    /// 运维显式确认数据损失后强制压缩：仅保留已成功解析的未提交记录，丢弃撕裂尾部及中部损坏槽位字节，并在成功后清除撕裂尾标记。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="Compact"/> 不同，本方法在 <see cref="HasUnrecoveredCorruptedTail"/> 为 <see langword="true"/> 时也会执行；
+    /// 调用方必须知晓损坏区域内可能存在的任何字节都将被永久丢弃。
+    /// </remarks>
+    /// <returns>本次压缩回收的磁盘字节数。</returns>
+    public long CompactDiscardingCorruptedTail()
+    {
+        lock (_writeLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_hasUnrecoveredCorruptedTail)
+            {
+                throw new InvalidOperationException(
+                    "No acknowledged corrupted tail is present; use Compact(force: true) for normal forced compaction.");
+            }
+
+            var reclaimed = CompactLocked(force: true);
+            _hasUnrecoveredCorruptedTail = false;
+            return reclaimed;
         }
     }
 
@@ -691,8 +791,13 @@ public sealed class FileWalOutbox : IWalOutbox
         _recordsInCurrentFile = 0;
 
         Span<byte> buf = stackalloc byte[RecordSize];
+        Span<byte> probeBuf = stackalloc byte[RecordSize];
         corruptedTailRecordsIgnored = 0;
         validOffset = 0;
+        var midFileCorrupted = 0;
+        var fileLength = RandomAccess.GetLength(_handle);
+        // 前向探测已确认存在的下一条有效记录偏移：在其之前的坏槽位均属中部损坏，无需重复探测（整体保持 O(n)）
+        long probedValidOffset = -1;
 
         while (true)
         {
@@ -706,8 +811,18 @@ public sealed class FileWalOutbox : IWalOutbox
 
             if (!WalRecordBinaryCodec.TryDecodeRecord(buf, out var recType, out var rec))
             {
+                // 按记录步长向后探测：若其后仍存在校验通过的记录，则属于中部损坏——跳过该槽位继续扫描，绝不截断其后的有效未投递记录
+                if (validOffset < probedValidOffset ||
+                    WalRecordBinaryCodec.TryFindNextValidRecord(_handle, validOffset + RecordSize, fileLength, probeBuf, out probedValidOffset))
+                {
+                    midFileCorrupted++;
+                    validOffset += RecordSize;
+                    _recordsInCurrentFile++;
+                    continue;
+                }
+
                 corruptedTailRecordsIgnored++;
-                break; // 检测到尾部撕裂或 CRC 校验失败，安全中止扫描
+                break; // 其后再无任何有效记录：确认为尾部撕裂或 CRC 校验失败，安全中止扫描
             }
 
             validOffset += RecordSize;
@@ -730,16 +845,23 @@ public sealed class FileWalOutbox : IWalOutbox
             }
         }
 
+        _midFileCorruptedRecords = midFileCorrupted;
+
         var currentLen = RandomAccess.GetLength(_handle);
         if (truncateCorruptedTail && currentLen > validOffset)
         {
             RandomAccess.SetLength(_handle, validOffset);
             RandomAccess.FlushToDisk(_handle);
             _writeOffset = validOffset;
+            _hasUnrecoveredCorruptedTail = false;
         }
         else
         {
             _writeOffset = currentLen;
+            if (truncateCorruptedTail)
+            {
+                _hasUnrecoveredCorruptedTail = false;
+            }
         }
 
         var sorted = new List<(long OrderSeq, WalOutboxRecord Record)>(_uncommitted.Count);

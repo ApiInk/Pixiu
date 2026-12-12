@@ -218,6 +218,52 @@ public sealed class KcpTransportOptions
     /// 为 <see langword="false"/>（默认）时，严格按 <c>(远端端点, Conv)</c> 组合路由以防止会话劫持。
     /// </remarks>
     public bool AllowNatMigration { get; set; }
+
+    /// <summary>
+    /// 获取或设置单条 KCP 连接允许堆积的最大未确认发送分段数（发送队列 + 在途窗口），防零窗口慢连接/恶意对端撑爆网关内存。
+    /// </summary>
+    /// <remarks>
+    /// 默认 0 表示自动：取 <c>max(4096, SendWindow × 16)</c>，随发送窗口线性扩展（默认 <see cref="SendWindow"/>=256 时为 4096）。
+    /// 每次写入前会按 <c>ceil(len / MSS)</c> 预估本次将新增的分段数并与上限比较，超限时以 <see cref="CloseReason.BackpressureExceeded"/> 关闭连接且不计为发送成功。
+    /// </remarks>
+    public int MaxPendingSendSegments { get; set; }
+
+    /// <summary>
+    /// 获取或设置单条 KCP 连接允许堆积的最大未确认发送载荷字节数（不含 24 字节包头）。
+    /// </summary>
+    /// <remarks>
+    /// 默认 0 表示自动：取「生效的 <see cref="MaxPendingSendSegments"/> × MSS」（即不比分段上限更严格）；
+    /// 生产环境可按单连接内存预算显式收紧（例如 1~2 MB），超限时以 <see cref="CloseReason.BackpressureExceeded"/> 关闭连接且不计为发送成功。
+    /// </remarks>
+    public long MaxPendingSendBytes { get; set; }
+
+    /// <summary>
+    /// 计算生效的单连接最大未确认发送分段数上限。
+    /// </summary>
+    internal int ResolveMaxPendingSendSegments()
+    {
+        if (MaxPendingSendSegments > 0)
+        {
+            return MaxPendingSendSegments;
+        }
+
+        var scaled = (long)SendWindow * 16L;
+        return (int)Math.Clamp(scaled, global::Pixiu.Transport.Kcp.KcpPipeConnection.DefaultMaxPendingSendPackets, int.MaxValue);
+    }
+
+    /// <summary>
+    /// 计算生效的单连接最大未确认发送载荷字节数上限。
+    /// </summary>
+    /// <param name="mss">KCP 单分段最大有效载荷字节数。</param>
+    internal long ResolveMaxPendingSendBytes(int mss)
+    {
+        if (MaxPendingSendBytes > 0)
+        {
+            return MaxPendingSendBytes;
+        }
+
+        return (long)ResolveMaxPendingSendSegments() * Math.Max(1, mss);
+    }
 }
 
 /// <summary>

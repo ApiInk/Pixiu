@@ -210,19 +210,20 @@ public sealed class SnowflakeIdGenerator
                 }
                 else
                 {
-                    // 检测物理时钟回拨幅度（排除正常的突发逻辑借位）
-                    var driftMs = lastTs - nowDelta;
-                    if (driftMs > _maxClockBackwardMs && driftMs > _maxLogicalBorrowMs)
+                    // 排除合法的逻辑借位后才是真实物理回拨幅度；任一配置阈值被突破都必须熔断。
+                    var logicalDriftMs = Math.Max(0, lastTs - nowDelta);
+                    var physicalDriftMs = Math.Max(0, logicalDriftMs - _maxLogicalBorrowMs);
+                    if (physicalDriftMs > _maxClockBackwardMs)
                     {
                         throw new InvalidOperationException(
-                            $"Clock moved backwards by {driftMs}ms, exceeding MaxClockBackwardMs ({_maxClockBackwardMs}ms).");
+                            $"Clock moved backwards by {physicalDriftMs}ms (after logical borrow allowance), exceeding MaxClockBackwardMs ({_maxClockBackwardMs}ms).");
                     }
 
                     nextSeq = (lastSeq + 1) & _sequenceMask;
                     if (nextSeq == 0)
                     {
                         // 同毫秒序列耗尽：允许在借位预算内平滑推进逻辑毫秒，否则自旋等待真实时钟追上
-                        if (driftMs >= _maxLogicalBorrowMs)
+                        if (logicalDriftMs >= _maxLogicalBorrowMs)
                         {
                             spin.SpinOnce();
                             continue;

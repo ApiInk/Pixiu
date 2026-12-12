@@ -3,7 +3,7 @@
 **English Wiki** | [简体中文 Wiki](Pixiu-Wiki使用手册.md) | [Back to Home](../README.md)
 
 > **Engineering Focus**: **NativeAOT Real-Time Edge & Combat Hot Path** (4-protocol gateway, clean-room zero-GC `PixiuKcpEngine`, all-entity-observer Dual-Ring AOI, GAS-Lite combat pipeline) · **Layered WAL Durability & Local-DB-Transaction Exact-Once Settlement** (unbuffered `IWalOutbox` + `WalDurabilityMode` + `WalOutboxRelay` + L1 `IdempotencyLedger` paired with **L2 `AdoNetTransactionalInbox` unique-constraint local transactions**)
-> **Applicable Version**: `1.3.0` (**`.NET 10.0` (LTS) + `.NET 11.0` Dual-TFM** + Verified NativeAOT + Microsoft Orleans `10.0`)
+> **Applicable Version**: `1.3.2` (**`.NET 10.0` (LTS) + `.NET 11.0` Dual-TFM** + Verified NativeAOT + Microsoft Orleans `10.0`)
 > **Local Build Feed**: `./artifacts/nupkgs` (build locally via `dotnet pack Pixiu.slnx -c Release -o ./artifacts/nupkgs`)
 
 ---
@@ -31,7 +31,7 @@ flowchart LR
     Client["Game Clients\nTCP / UDP / KCP / WS(S)"] --> GW["Pixiu.Gateway.Host (NativeAOT)\n• 14B Frame + AEAD + Anti-Replay\n• Login Queue LoginAdmission\n• Dual-Channel + MTU Coalescing + 3-Tier QoS\n• 300s Ring Metrics & Prometheus"]
     GW -->|"BattlePlaneBridge\nInternalRpc (13000..15999)"| Battle["Pixiu.Battle.Host (NativeAOT)\n• Sparse-Set Lite-ECS\n• Dual-Ring AOI + 3-Tier Causal Sync\n• Combat Primitives + A* Anti-Cheat\n• Timing Wheel + IWalOutbox"]
     GW -->|"OuterPlaneBridge\nInternalRpc (10000..12999, 16000+)"| Outer["Pixiu.Outer.Host (Orleans 10 Silo)\n• OuterIngressServer\n• ClusterDirectoryGrain\n• SessionAnchorGrain\n• SettlementConsumerGrain"]
-    Battle -->|"WalOutboxRelay Exact-Once"| Outer
+    Battle -->|"At-Least-Once WAL Relay"| Outer
     Outer --> DB[("PostgreSQL / Redis")]
 ```
 
@@ -40,7 +40,7 @@ flowchart LR
 - **Eliminates Distributed-Lock Hell of "All-Bare-Metal" Outer Systems**: Inventory, trading, billing, guilds, and mail demand strict transactional consistency and rapid iteration. Delegating them to **Orleans 10 Virtual Actors** serializes per-player mutations automatically without fragile manual Redis locks.
 - **Zero-Coupling Binary Bridge**: Edge and Battle nodes have **zero `Orleans.Client` dependency**. They bridge into the Orleans cluster via multiplexed 28B `InternalRpc` and crash-safe `IWalOutbox` + `WalOutboxRelay`, isolating fault blast radiuses while guaranteeing zero lost combat settlements even across Outer cluster restarts.
 
-### Full 9-Package Matrix (Lock-Step Version `1.3.0` · Dual-TFM `net10.0` LTS + `net11.0`)
+### Full 9-Package Matrix (Lock-Step Version `1.3.2` · Dual-TFM `net10.0` LTS + `net11.0`)
 
 For maximum simplicity, install **`Pixiu` (1 package)** to get the entire Pure-AOT stack (`Core + Gateway + Battle + Client + Protobuf.Bindings + Generators`) with zero Orleans or forced `Google.Protobuf` runtime overhead (unused subsystems are trimmed automatically under `<PublishAot>true</PublishAot>`). For strict microservice separation or Orleans 10 Silos, reference the role-specific packages below:
 
@@ -92,7 +92,7 @@ dotnet new install Pixiu.Templates
 
 # Or from local build output
 dotnet pack Pixiu.slnx -c Release -o ./artifacts/nupkgs
-dotnet new install ./artifacts/nupkgs/Pixiu.Templates.1.3.0.nupkg
+dotnet new install ./artifacts/nupkgs/Pixiu.Templates.1.3.2.nupkg
 ```
 
 ### 2. Optional Local `NuGet.config` (Offline / Local Feed Development)
@@ -197,6 +197,8 @@ options.Transport.Listeners.Add(new ListenEndpointOptions
 | `1009` | `QueueStatusPush` | S→C | — | `[state:1B(0=Queued/1=Full/2=Cancelled)][pos:4B][total:4B][estWaitSec:4B]` |
 | `1010` | `QueueCancelReq` | C→S | No | Empty payload |
 | `1011` | `MaintenanceNoticePush` | S→C | — | `[state:1B(0=Open/1=Maint/2=Draining)][countdownSec:4B][reasonUtf8...]` |
+| `1012` | `RekeyNotify` | S→C | — | `[nextKeyEpoch:4B][rekeySalt:16B]` (AEAD transparent `HKDF-SHA256` session key rotation) |
+| `1013` | `RekeyAck` | C→S | Yes | `[ackedKeyEpoch:4B]` (encrypted under newly derived `nextKeyEpoch` key with reset `MessageId = 1`) |
 
 ### 3. Security Hardening, Graceful Drain & Pluggable Frame Codecs
 - **Maintenance Whitelist & Concurrent Bounded Drain**:
@@ -374,7 +376,7 @@ Bundled automatically inside `Pixiu` (or installable standalone in a shared `MyG
     - `ProcessCrashSafe` *(default)*: **0 lost records on process crash or `SIGKILL` (`kill -9`)**; sudden hardware power cut may lose un-flushed OS dirty pages.
     - `GroupCommit`: `WalOutboxRelay` invokes `Flush(flushToDisk: true)` once per relay batch.
     - `FsyncEveryWrite`: calls `FlushToDisk` on every `Append` for per-record power-cut durability (SSD IOPS bound).
-  - **L1 + L2 Exact-Once Settlement**: `IdempotencyLedger` is an L1 bounded in-memory ring cache; production settlements use `AdoNetTransactionalInbox` / `AdoNetTransactionalSettlementProcessorBase` (`PostgreSQL ON CONFLICT DO NOTHING`, `SQLite INSERT OR IGNORE`, `MySQL INSERT IGNORE`, `SqlServer`) to execute the `event_id` unique-constraint insert and player asset mutation inside the **same local DB transaction**.
+  - **L1 + L2 Single-DB Exact-Once Effect vs. Cross-DB Trades**: `WalOutboxRelay` provides **At-Least-Once** event delivery; `IdempotencyLedger` is an L1 bounded in-memory ring cache; production single-DB settlements use `AdoNetTransactionalInbox` / `AdoNetTransactionalSettlementProcessorBase` (`PostgreSQL ON CONFLICT DO NOTHING`, `SQLite INSERT OR IGNORE`, `MySQL INSERT IGNORE`, `SqlServer`) to execute the `event_id` unique-constraint insert and player asset mutation inside the **same local DB transaction**. Note that `WAL + Inbox` is **NOT** a distributed ACID transaction manager: multi-aggregate trades spanning separate databases (e.g. Player A ↔ Player B on different shards) require single-DB transaction consolidation or explicit business-layer TCC/Saga reservation & compensation.
   - **Cluster `WorkerId` Leases & Multi-Silo Directory Failover**: Use `LeasedSnowflakeIdGenerator.AcquireAsync(new OrleansWorkerIdLeaseProvider(grainFactory), nodeId)` for conflict-checked, partition-fenced Snowflake IDs, and register a shared `IClusterDirectoryStateStore` in multi-Silo clusters so `SceneRoute.OwnerEpoch` and `WorkerId` leases survive Silo failover.
 
 ### 3. Lock-Free Config Hot-Reload & Layered Node Configuration (`Pixiu.Config`)
@@ -400,7 +402,7 @@ Bundled automatically inside `Pixiu` (or installable standalone in a shared `MyG
 
 ## 10. Verified Benchmark Reference Table (Full Conditions Disclosed)
 
-> Environment: Windows 11 Pro (`10.0.26300`), `.NET 11.0.100` (Server GC), Intel Core i9-14900HX (`24C/32T`), **`129/129` tests passing on both `net10.0` and `net11.0`**, **0 `IL2xxx`/`IL3xxx` NativeAOT warnings & 0 managed `Host.dll` files**. Raw logs & CLI commands: [`../benchmarks/results/win11-local-1.3.0.txt`](../benchmarks/results/win11-local-1.3.0.txt) · [`../benchmarks/README.md`](../benchmarks/README.md).
+> Environment: Windows 11 Pro (`10.0.26300`), `.NET 11.0.100` (Server GC), Intel Core i9-14900HX (`24C/32T`), **`145/145` tests passing on both `net10.0` and `net11.0`** (including C# `PixiuKcpEngine` ↔ official C `skywind3000/kcp` v1.7 `ikcp.c` P/Invoke interop & live multi-epoch AEAD Rekey), **0 `IL2xxx`/`IL3xxx` NativeAOT warnings & 0 managed `Host.dll` files**. Raw logs & CLI commands: [`../benchmarks/results/win11-local-1.3.0.txt`](../benchmarks/results/win11-local-1.3.0.txt) · [`../benchmarks/README.md`](../benchmarks/README.md).
 
 | Suite / Scenario | Topology & Cipher / Condition | Measured Throughput / Latency | Window GC & Exact `B/op` |
 | :--- | :--- | :--- | :--- |

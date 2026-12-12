@@ -183,6 +183,11 @@ public sealed class InternalRpcConnection : IAsyncDisposable
                                 PeerNodeId = Encoding.UTF8.GetString(frame.PayloadSpan);
                                 await onFrame(this, frame).ConfigureAwait(false);
                             }
+                            else if (frame.Kind == InternalFrameKind.RpcResponse)
+                            {
+                                // 超时后到达的孤儿响应不得误入业务回调；池化帧必须在此归还。
+                                frame.Dispose();
+                            }
                             else
                             {
                                 await onFrame(this, frame).ConfigureAwait(false);
@@ -265,7 +270,7 @@ public sealed class InternalRpcConnection : IAsyncDisposable
         if (IsClosed || ct.IsCancellationRequested) return false;
 
         var len = InternalFrameCodec.EncodeSinglePooled(kind, flags, protoId, messageId, roleId, sceneId, payload, out var rented, traceId);
-        return TryEnqueueSendBuffer(rented, len);
+        return TryEnqueueSendBuffer(rented, len, isMultiPlayerPush: false);
     }
 
     /// <summary>
@@ -299,6 +304,9 @@ public sealed class InternalRpcConnection : IAsyncDisposable
     /// <summary>
     /// 非阻塞地将多目标共享负载批量推送帧写入连接独立有界发送队列；队列满载或连接关闭时立即归还池化缓冲并返回 <see langword="false"/>。
     /// </summary>
+    /// <remarks>
+    /// 仅「发送队列满载」导致的丢弃计入 <see cref="DroppedMultiPlayerPushCount"/>；目标列表为空、令牌已取消或连接已关闭均不计为背压丢帧。
+    /// </remarks>
     public bool TrySendMultiPlayerPush(
         ushort protoId,
         uint messageId,
@@ -310,8 +318,13 @@ public sealed class InternalRpcConnection : IAsyncDisposable
         if (IsClosed || targetRoleIds.IsEmpty || ct.IsCancellationRequested) return false;
 
         var len = InternalFrameCodec.EncodeMultiPlayerPushPooled(protoId, messageId, sceneId, targetRoleIds, sharedPayload, out var rented);
-        return TryEnqueueSendBuffer(rented, len);
+        return TryEnqueueSendBuffer(rented, len, isMultiPlayerPush: true);
     }
+
+    private long _droppedMultiPlayerPushCount;
+
+    /// <summary>获取因内部 RPC 发送队列满载而被丢弃的多玩家组播帧累计次数（同步 <see cref="TrySendMultiPlayerPush"/> 与异步 <see cref="SendMultiPlayerPushAsync"/> 均覆盖，供监控告警与背压观测）。</summary>
+    public long DroppedMultiPlayerPushCount => Volatile.Read(ref _droppedMultiPlayerPushCount);
 
     /// <summary>
     /// 异步发送多目标共享负载的批量推送帧，由网关侧拆包后分发给所有目标角色。
@@ -331,6 +344,7 @@ public sealed class InternalRpcConnection : IAsyncDisposable
         ReadOnlySpan<byte> sharedPayload,
         CancellationToken ct = default)
     {
+        // 丢帧计数统一由 TryEnqueueSendBuffer 在队列满载时执行，此处不再重复累加
         _ = TrySendMultiPlayerPush(protoId, messageId, sceneId, targetRoleIds, sharedPayload, ct);
         return ValueTask.CompletedTask;
     }
@@ -377,7 +391,7 @@ public sealed class InternalRpcConnection : IAsyncDisposable
         }
     }
 
-    private bool TryEnqueueSendBuffer(byte[] rented, int len)
+    private bool TryEnqueueSendBuffer(byte[] rented, int len, bool isMultiPlayerPush)
     {
         if (!IsClosed && _sendChannel.Writer.TryWrite(new OutboundSendItem(rented, len)))
         {
@@ -386,6 +400,13 @@ public sealed class InternalRpcConnection : IAsyncDisposable
 
         ArrayPool<byte>.Shared.Return(rented);
         Interlocked.Increment(ref _framesDropped);
+
+        // 仅「连接仍存活但有界发送队列满载」才是真实的组播背压丢帧（Close() 先置位 _closed 再完结通道，关闭竞态不会误计）
+        if (isMultiPlayerPush && !IsClosed)
+        {
+            Interlocked.Increment(ref _droppedMultiPlayerPushCount);
+        }
+
         return false;
     }
 

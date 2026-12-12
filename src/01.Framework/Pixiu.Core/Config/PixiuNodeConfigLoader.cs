@@ -495,16 +495,43 @@ public static class PixiuNodeConfigLoader
     }
 
     /// <summary>将标准节点配置序列化为缩进友好的 JSON 文本（零反射 AOT 安全）。</summary>
-    public static string ToJson(PixiuGatewayNodeConfig config) =>
-        JsonSerializer.Serialize(config, PixiuNodeConfigJsonContext.Default.PixiuGatewayNodeConfig);
+    /// <remarks>
+    /// 出于安全默认，敏感字段（<c>MonitoringHttpBearerToken</c>、<c>AuthHmacSecretHex</c>、<c>WebSocketTlsCertPassword</c>）非空时输出为 <c>"***"</c>，
+    /// 可安全用于日志与诊断导出；若需导出可被重新加载的完整配置，请使用 <see cref="ToJson(PixiuGatewayNodeConfig, bool)"/> 并显式传入 <c>includeSecrets: true</c>。
+    /// </remarks>
+    public static string ToJson(PixiuGatewayNodeConfig config) => ToJson(config, includeSecrets: false);
 
-    /// <summary>将标准战斗节点配置序列化为缩进友好的 JSON 文本（零反射 AOT 安全）。</summary>
-    public static string ToJson(PixiuBattleNodeConfig config) =>
-        JsonSerializer.Serialize(config, PixiuNodeConfigJsonContext.Default.PixiuBattleNodeConfig);
+    /// <summary>将标准网关节点配置序列化为缩进友好的 JSON 文本（零反射 AOT 安全），可显式选择是否包含敏感字段明文。</summary>
+    /// <param name="config">待导出的网关节点配置。</param>
+    /// <param name="includeSecrets">为 <see langword="false"/>（默认）时将非空敏感字段脱敏为 <c>"***"</c>；仅在需要完整往返加载时传入 <see langword="true"/>。</param>
+    public static string ToJson(PixiuGatewayNodeConfig config, bool includeSecrets)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var exported = includeSecrets ? config : config.CloneWithRedactedSecrets();
+        return JsonSerializer.Serialize(exported, PixiuNodeConfigJsonContext.Default.PixiuGatewayNodeConfig);
+    }
 
-    /// <summary>将标准外围集群节点配置序列化为缩进友好的 JSON 文本（零反射 AOT 安全）。</summary>
-    public static string ToJson(PixiuOuterNodeConfig config) =>
-        JsonSerializer.Serialize(config, PixiuNodeConfigJsonContext.Default.PixiuOuterNodeConfig);
+    /// <summary>将标准战斗节点配置序列化为缩进友好的 JSON 文本（默认脱敏）。</summary>
+    public static string ToJson(PixiuBattleNodeConfig config) => ToJson(config, includeSecrets: false);
+
+    /// <summary>将标准战斗节点配置序列化为 JSON 文本，可选择是否包含自定义 Settings 明文。</summary>
+    public static string ToJson(PixiuBattleNodeConfig config, bool includeSecrets)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var exported = includeSecrets ? config : config.CloneWithRedactedSecrets();
+        return JsonSerializer.Serialize(exported, PixiuNodeConfigJsonContext.Default.PixiuBattleNodeConfig);
+    }
+
+    /// <summary>将标准外围集群节点配置序列化为缩进友好的 JSON 文本（默认脱敏）。</summary>
+    public static string ToJson(PixiuOuterNodeConfig config) => ToJson(config, includeSecrets: false);
+
+    /// <summary>将标准外围集群节点配置序列化为 JSON 文本，可选择是否包含连接串明文。</summary>
+    public static string ToJson(PixiuOuterNodeConfig config, bool includeSecrets)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var exported = includeSecrets ? config : config.CloneWithRedactedSecrets();
+        return JsonSerializer.Serialize(exported, PixiuNodeConfigJsonContext.Default.PixiuOuterNodeConfig);
+    }
 
     /// <summary>
     /// 按标准分层优先级加载并校验网关节点配置。
@@ -661,6 +688,7 @@ public static class PixiuNodeConfigLoader
 
         c.MonitoringHttpIp = GetStr(m, nameof(c.MonitoringHttpIp), c.MonitoringHttpIp);
         c.MonitoringHttpPort = GetInt(m, nameof(c.MonitoringHttpPort), c.MonitoringHttpPort);
+        c.MonitoringHttpBearerToken = GetStr(m, nameof(c.MonitoringHttpBearerToken), c.MonitoringHttpBearerToken);
         c.MetricsSampleIntervalMs = GetInt(m, nameof(c.MetricsSampleIntervalMs), c.MetricsSampleIntervalMs);
         c.MetricsHistorySeconds = GetInt(m, nameof(c.MetricsHistorySeconds), c.MetricsHistorySeconds);
 
@@ -679,6 +707,7 @@ public static class PixiuNodeConfigLoader
         c.CompressionThresholdBytes = GetInt(m, nameof(c.CompressionThresholdBytes), c.CompressionThresholdBytes);
         c.EnableAntiReplay = GetBool(m, nameof(c.EnableAntiReplay), c.EnableAntiReplay);
         c.AllowInsecureDevAuth = GetBool(m, nameof(c.AllowInsecureDevAuth), c.AllowInsecureDevAuth);
+        c.UseAesGcmAead = GetBool(m, nameof(c.UseAesGcmAead), c.UseAesGcmAead);
         c.AuthHmacSecretHex = GetStr(m, nameof(c.AuthHmacSecretHex), c.AuthHmacSecretHex);
         c.MaxPacketsPerSecPerSession = GetDouble(m, nameof(c.MaxPacketsPerSecPerSession), c.MaxPacketsPerSecPerSession);
         c.MaxAuthPerSecPerIp = GetDouble(m, nameof(c.MaxAuthPerSecPerIp), c.MaxAuthPerSecPerIp);
@@ -924,7 +953,16 @@ public sealed class PixiuConfigWatcher<TConfig> : IDisposable
                 var prev = _store.Current;
                 var next = _loader(_sources);
                 _store.Swap(next);
-                _onReloaded?.Invoke(prev, next);
+
+                // 快照已原子生效；回调异常不得把成功重载报告为失败，也不得回滚已生效配置。
+                try
+                {
+                    _onReloaded?.Invoke(prev, next);
+                }
+                catch (Exception callbackEx)
+                {
+                    _onReloadError?.Invoke(callbackEx);
+                }
                 return true;
             }
             catch (Exception ex)

@@ -811,7 +811,9 @@ public sealed class ProjectileArena
 
         // 在到期时刻（含最后一跳）结算所有已到达的法阵脉动
         var tickLimit = Math.Min(nowMs, _slots[idx].ExpireMs);
-        while (_slots[idx].NextZoneTickMs <= tickLimit)
+        const int maxCatchUpPulses = 64;
+        var catchUpBudget = maxCatchUpPulses;
+        while (_slots[idx].NextZoneTickMs <= tickLimit && catchUpBudget-- > 0)
         {
             var pulseMs = _slots[idx].NextZoneTickMs;
             if (spec.TickIntervalMs > 0)
@@ -834,6 +836,13 @@ public sealed class ProjectileArena
                 DespawnSlot(idx, ProjectileDespawnReason.Expired, nowMs, callbacks);
                 return;
             }
+        }
+
+        if (IsSlotStillSame(idx, version) &&
+            _slots[idx].NextZoneTickMs <= tickLimit &&
+            spec.TickIntervalMs > 0)
+        {
+            _slots[idx].NextZoneTickMs = tickLimit + spec.TickIntervalMs;
         }
 
         if (IsSlotStillSame(idx, version) && nowMs >= _slots[idx].ExpireMs)

@@ -50,7 +50,7 @@ internal sealed class KcpTransportListener : ITransportListener
         _logger = logger;
 
         var kcp = endpointOptions.Kcp;
-        _tickScheduler = new KcpTickScheduler(kcp.TickShards, kcp.IntervalMs);
+        _tickScheduler = new KcpTickScheduler(kcp.TickShards, kcp.IntervalMs, logger);
     }
 
     public void Start(Func<PipeConnectionBase, ValueTask> onConnectionAccepted)
@@ -163,6 +163,14 @@ internal sealed class KcpTransportListener : ITransportListener
                         }
                     }
 
+                    // 迁移候选端点在业务包验证前不得注入 KCP 控制帧（ACK/UNA/WINS）：
+                    // 仅凭 4 字节 conv 的攻击者否则可错误释放真实发送窗口中的未确认载荷。
+                    if (!conn.CurrentEndpointKey.Equals(epKey) && datagram[4] != PixiuKcpEngine.CmdPush)
+                    {
+                        _metrics.OnDroppedDatagram();
+                        continue;
+                    }
+
                     // 严格非阻塞注入 KCP，绝不 await FlushAsync 拖死同端口其他连接
                     conn.InputDatagram(datagram);
                 }
@@ -253,6 +261,17 @@ internal sealed class KcpTransportListener : ITransportListener
             try { cts.Cancel(); } catch { }
         }
 
+        // 先停 socket 并等待接收循环彻底退出，避免它在关停窗口内新建并注册连接；
+        // 之后再关闭全部连接并 Dispose 调度器，杜绝僵尸连接。
+        var socket = Interlocked.Exchange(ref _socket, null);
+        socket?.Dispose();
+
+        var task = _receiveTask;
+        if (task is not null)
+        {
+            try { await task.ConfigureAwait(false); } catch { }
+        }
+
         foreach (var kv in _connections)
         {
             await kv.Value.CloseAsync(CloseReason.ServerShutdown).ConfigureAwait(false);
@@ -265,16 +284,6 @@ internal sealed class KcpTransportListener : ITransportListener
         _convConnections.Clear();
 
         await _tickScheduler.DisposeAsync().ConfigureAwait(false);
-
-        var socket = Interlocked.Exchange(ref _socket, null);
-        socket?.Dispose();
-
-        var task = _receiveTask;
-        if (task is not null)
-        {
-            try { await task.ConfigureAwait(false); } catch { }
-        }
-
         cts?.Dispose();
     }
 

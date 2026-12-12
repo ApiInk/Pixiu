@@ -152,15 +152,16 @@ public sealed class CronExpression
     {
         var local = afterExclusiveUtc.ToOffset(zoneOffset).DateTime;
         // 截断毫秒并严格递增 1 秒
-        var t = new DateTime(local.Year, local.Month, local.Day, local.Hour, local.Minute, local.Second, DateTimeKind.Unspecified)
-            .AddSeconds(1);
-        var maxYear = t.Year + 8;
+        var baseTime = new DateTime(local.Year, local.Month, local.Day, local.Hour, local.Minute, local.Second, DateTimeKind.Unspecified);
+        var t = baseTime >= DateTime.MaxValue.AddSeconds(-1) ? DateTime.MaxValue : baseTime.AddSeconds(1);
+        var maxYear = Math.Min(9999, t.Year + 8);
 
         while (t.Year <= maxYear)
         {
             // 1. 匹配月份
             if (!TryFindNextBit(_monthsMask, t.Month, 12, out var nextMonth))
             {
+                if (t.Year >= 9999) break;
                 t = new DateTime(t.Year + 1, 1, 1, 0, 0, 0, DateTimeKind.Unspecified);
                 continue;
             }

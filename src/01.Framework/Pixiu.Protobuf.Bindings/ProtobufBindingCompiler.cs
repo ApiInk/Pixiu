@@ -183,6 +183,9 @@ public static class ProtobufBindingCompiler
 
             if (!root.TryGetProperty("messages", out var messagesObj) || messagesObj.ValueKind != JsonValueKind.Object)
             {
+                // strictVerify/零漂移校验必须把“整个 messages 段缺失”视为错误，否则会静默生成 0 条绑定。
+                diagnostics.Add(new ProtoBindingDiagnostic(
+                    "PIXIUPROTO002", true, jsonPath, 1, "协议绑定清单缺少合法的 'messages' JSON 对象"));
                 return;
             }
 

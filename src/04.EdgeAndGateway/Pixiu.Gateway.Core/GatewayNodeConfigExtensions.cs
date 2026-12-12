@@ -19,12 +19,14 @@ public static class GatewayNodeConfigExtensions
     /// <param name="queuePriorityResolver">可选的排队优先级钩子（返回值越大排位越前）。</param>
     /// <param name="maintenanceWhitelistResolver">可选的自定义维护模式白名单判定钩子（会与配置中的 <c>MaintenanceWhitelistIps</c> 取并集）。</param>
     /// <param name="frameCodec">可选的自定义外层线协议帧编解码器（为空时默认使用 14 字节大端帧头 <see cref="DefaultGamePacketFrameCodec.Instance"/>）。</param>
+    /// <param name="aeadCipher">可选的 AEAD 认证加密器（为空时按 <c>config.UseAesGcmAead</c> 自动决定是否启用 <see cref="AesGcmPacketCipher.Instance"/>）。</param>
     public static GatewayOptions ToGatewayOptions(
         this PixiuGatewayNodeConfig config,
         IPacketCipher? cipher = null,
         Func<GatewaySession, ReadOnlyMemory<byte>, int>? queuePriorityResolver = null,
         Func<GatewaySession, ReadOnlyMemory<byte>, bool>? maintenanceWhitelistResolver = null,
-        IPacketFrameCodec? frameCodec = null)
+        IPacketFrameCodec? frameCodec = null,
+        IAeadPacketCipher? aeadCipher = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ((IPixiuNodeConfig)config).EnsureValid();
@@ -60,11 +62,15 @@ public static class GatewayNodeConfigExtensions
             };
         }
 
+        // "*" / 空白 / "Any" 等通配写法统一归一化为 "0.0.0.0"（传输层监听器与监控端点解析器均可识别），与节点配置 ValidateIp 白名单保持一致
+        var bindIp = NormalizeListenIp(config.BindIp);
+
         var options = new GatewayOptions
         {
             GatewayId = config.NodeId,
-            MonitoringHttpIp = config.MonitoringHttpIp,
+            MonitoringHttpIp = NormalizeListenIp(config.MonitoringHttpIp),
             MonitoringHttpPort = config.MonitoringHttpPort,
+            AdminBearerToken = config.MonitoringHttpBearerToken,
             MetricsSampleIntervalMs = config.MetricsSampleIntervalMs,
             MetricsHistorySeconds = config.MetricsHistorySeconds,
             OutboundShardCount = config.OutboundShardCount,
@@ -96,7 +102,8 @@ public static class GatewayNodeConfigExtensions
             Protocol = new ProtocolOptions
             {
                 ValidateCrc32 = config.ValidateCrc32,
-                Cipher = cipher ?? LcgXorPacketCipher.Instance,
+                Cipher = cipher ?? (config.UseAesGcmAead || aeadCipher is not null ? NoOpPacketCipher.Instance : LcgXorPacketCipher.Instance),
+                AeadCipher = aeadCipher ?? (config.UseAesGcmAead ? AesGcmPacketCipher.Instance : null),
                 Compressor = compressor,
                 CompressionThresholdBytes = config.CompressionThresholdBytes,
                 FrameCodec = frameCodec ?? DefaultGamePacketFrameCodec.Instance,
@@ -107,7 +114,7 @@ public static class GatewayNodeConfigExtensions
         {
             options.Transport.Listeners.Add(new ListenEndpointOptions
             {
-                Ip = config.BindIp,
+                Ip = bindIp,
                 Port = config.TcpPort,
                 Protocol = TransportProtocol.Tcp,
                 Backlog = config.TcpBacklog,
@@ -118,7 +125,7 @@ public static class GatewayNodeConfigExtensions
         {
             options.Transport.Listeners.Add(new ListenEndpointOptions
             {
-                Ip = config.BindIp,
+                Ip = bindIp,
                 Port = config.UdpPort,
                 Protocol = TransportProtocol.Udp,
             });
@@ -128,7 +135,7 @@ public static class GatewayNodeConfigExtensions
         {
             options.Transport.Listeners.Add(new ListenEndpointOptions
             {
-                Ip = config.BindIp,
+                Ip = bindIp,
                 Port = config.KcpPort,
                 Protocol = TransportProtocol.Kcp,
             });
@@ -146,7 +153,7 @@ public static class GatewayNodeConfigExtensions
 
             options.Transport.Listeners.Add(new ListenEndpointOptions
             {
-                Ip = config.BindIp,
+                Ip = bindIp,
                 Port = config.WebSocketPort,
                 Protocol = TransportProtocol.WebSocket,
                 Backlog = config.TcpBacklog,
@@ -159,5 +166,21 @@ public static class GatewayNodeConfigExtensions
         }
 
         return options;
+    }
+
+    /// <summary>
+    /// 将监听 IP 配置中的通配写法（空白、<c>"*"</c>、<c>"Any"</c>）归一化为 <c>"0.0.0.0"</c>，其余值去除首尾空白后原样返回。
+    /// </summary>
+    internal static string NormalizeListenIp(string? ip)
+    {
+        if (string.IsNullOrWhiteSpace(ip))
+        {
+            return "0.0.0.0";
+        }
+
+        var trimmed = ip.Trim();
+        return trimmed == "*" || string.Equals(trimmed, "Any", StringComparison.OrdinalIgnoreCase)
+            ? "0.0.0.0"
+            : trimmed;
     }
 }

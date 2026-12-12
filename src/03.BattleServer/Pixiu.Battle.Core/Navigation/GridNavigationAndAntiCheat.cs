@@ -209,8 +209,9 @@ public sealed class GridAStarPathfinder
     private readonly int[] _cameFrom;
     private readonly int[] _openStamp;
     private readonly int[] _closedStamp;
-    private readonly int[] _heapNode;
-    private readonly int[] _heapF;
+    // 惰性删除（lazy decrease-key）策略下同一节点最多可被重复入堆 8 次，堆容量不足时自动倍增扩容（稳态下不再分配）
+    private int[] _heapNode;
+    private int[] _heapF;
     private int _heapCount;
     private int _stamp;
 
@@ -345,8 +346,15 @@ public sealed class GridAStarPathfinder
 
     private void HeapPush(int node, int f)
     {
+        if (_heapCount >= _heapNode.Length)
+        {
+            // 绝不丢弃已标记 Open 且已更新 gScore 的节点（否则会产生虚假的“无路径”），改为倍增扩容
+            var newLen = Math.Max(16, _heapNode.Length * 2);
+            Array.Resize(ref _heapNode, newLen);
+            Array.Resize(ref _heapF, newLen);
+        }
+
         var i = _heapCount++;
-        if (i >= _heapNode.Length) return; // 堆容量边界保护
         _heapNode[i] = node;
         _heapF[i] = f;
         while (i > 0)
@@ -397,6 +405,8 @@ public enum MovementValidationStatus : byte
     WallClip = 2,
     /// <summary>单位时间位移距离超过允许速度上限（加速挂/非法瞬移）。</summary>
     SpeedHack = 3,
+    /// <summary>坐标非有限数值（<c>NaN</c>/<c>Infinity</c>），一律拒绝（v1.3.2 新增）。</summary>
+    InvalidCoordinate = 4,
 }
 
 /// <summary>
@@ -429,6 +439,41 @@ public sealed class MovementAntiCheatValidator(
     float speedToleranceFactor = 1.25f,
     float jitterGraceUnits = 25f)
 {
+    /// <summary>获取校验器使用的导航网格地图（同时作为场景坐标边界来源）。</summary>
+    public GridNavMap Map => map;
+
+    /// <summary>
+    /// 判断世界坐标是否为有限数值且位于导航网格有效边界内。
+    /// </summary>
+    /// <param name="x">世界坐标 X。</param>
+    /// <param name="y">世界坐标 Y。</param>
+    /// <returns>坐标有限且落在网格范围内时返回 <c>true</c>。</returns>
+    public bool IsInBounds(float x, float y)
+    {
+        if (!float.IsFinite(x) || !float.IsFinite(y)) return false;
+        var (gx, gy) = map.WorldToGrid(x, y);
+        return map.InBounds(gx, gy);
+    }
+
+    /// <summary>
+    /// 将有限世界坐标钳制到导航网格有效边界内（上界向内收缩 0.01 格）；非有限坐标输出网格 (0, 0) 格中心。
+    /// </summary>
+    /// <param name="x">待钳制的世界坐标 X。</param>
+    /// <param name="y">待钳制的世界坐标 Y。</param>
+    /// <returns>钳制后的世界坐标元组。</returns>
+    public (float X, float Y) ClampToBounds(float x, float y)
+    {
+        if (!float.IsFinite(x) || !float.IsFinite(y))
+        {
+            return map.GridToWorldCenter(0, 0);
+        }
+
+        // 上界向内收缩 0.01 格，避免浮点舍入导致 WorldToGrid 恰好落在 Width/Height 越界格
+        var maxX = MathF.Max(map.OriginX, map.OriginX + (map.Width - 0.01f) * map.CellSize);
+        var maxY = MathF.Max(map.OriginY, map.OriginY + (map.Height - 0.01f) * map.CellSize);
+        return (Math.Clamp(x, map.OriginX, maxX), Math.Clamp(y, map.OriginY, maxY));
+    }
+
     /// <summary>
     /// 校验客户端上报的单步位移是否合法，并返回服务端权威坐标（非法时回退至上一合法坐标）。
     /// </summary>
@@ -439,6 +484,11 @@ public sealed class MovementAntiCheatValidator(
     /// <param name="deltaMs">距上次校验经过的时间间隔（毫秒）。</param>
     /// <param name="maxMoveSpeed">角色当前权威最大移动速度（世界单位/秒）。</param>
     /// <returns>包含校验状态与服务端权威坐标的结果结构体。</returns>
+    /// <remarks>
+    /// 任何非有限坐标（<c>NaN</c>/<c>Infinity</c>）均返回 <see cref="MovementValidationStatus.InvalidCoordinate"/>；
+    /// 若连上一合法坐标本身也非有限，权威坐标将回退为钳制到边界内的有限点（见 <see cref="ClampToBounds"/>），绝不输出 NaN。
+    /// 非有限或负数的 <paramref name="maxMoveSpeed"/> 按 0 处理（仅允许 <c>jitterGraceUnits</c> 范围内的微小位移）。
+    /// </remarks>
     public MovementValidationResult ValidateStep(
         float prevX,
         float prevY,
@@ -447,6 +497,22 @@ public sealed class MovementAntiCheatValidator(
         int deltaMs,
         float maxMoveSpeed)
     {
+        if (!float.IsFinite(prevX) || !float.IsFinite(prevY))
+        {
+            var (cx, cy) = ClampToBounds(nextX, nextY);
+            return new MovementValidationResult(MovementValidationStatus.InvalidCoordinate, cx, cy);
+        }
+
+        if (!float.IsFinite(nextX) || !float.IsFinite(nextY))
+        {
+            return new MovementValidationResult(MovementValidationStatus.InvalidCoordinate, prevX, prevY);
+        }
+
+        if (!float.IsFinite(maxMoveSpeed) || maxMoveSpeed < 0f)
+        {
+            maxMoveSpeed = 0f;
+        }
+
         var (gx, gy) = map.WorldToGrid(nextX, nextY);
         if (!map.InBounds(gx, gy))
         {

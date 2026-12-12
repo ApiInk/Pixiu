@@ -119,20 +119,77 @@ public sealed class GamePacketPipelineFilter : FixedHeaderPipelineFilter<PooledP
             if (Context is ISessionCryptoContext crypto)
             {
                 var sessionKey = crypto.SessionKey;
+                var primarySeed = crypto.CryptoSeed;
                 if (_options.AeadCipher is not null && !sessionKey.IsEmpty)
                 {
                     plainLen = bodyLength - _options.AeadCipher.TagSize;
-                    if (plainLen < 0 || !_options.AeadCipher.TryDecrypt(
-                            sessionKey, crypto.CryptoSeed, protoId, messageId, bodySpan, bodySpan[..plainLen], _direction))
+                    if (plainLen < 0)
                     {
                         ArrayPool<byte>.Shared.Return(rented);
                         _onCrcMismatch?.Invoke(protoId, messageId, expectedCrc, 0);
                         return null;
                     }
+
+                    var secondaryKey = crypto.SecondarySessionKey;
+                    var primaryCached = _options.AeadCipher is AesGcmPacketCipher ? crypto.PrimaryAeadSessionCipher : null;
+                    var secondaryCached = _options.AeadCipher is AesGcmPacketCipher ? crypto.SecondaryAeadSessionCipher : null;
+                    if (secondaryKey.IsEmpty)
+                    {
+                        // 热路径（99.9999% 稳态帧）：无 Rekey 过渡密钥时原地零拷贝解密，优先复用会话级 AesGcm 原生句柄
+                        var decrypted = primaryCached is not null
+                            ? primaryCached.TryDecrypt(primarySeed, protoId, messageId, bodySpan, bodySpan[..plainLen], _direction)
+                            : _options.AeadCipher.TryDecrypt(sessionKey, primarySeed, protoId, messageId, bodySpan, bodySpan[..plainLen], _direction);
+                        if (!decrypted)
+                        {
+                            ArrayPool<byte>.Shared.Return(rented);
+                            _onCrcMismatch?.Invoke(protoId, messageId, expectedCrc, 0);
+                            return null;
+                        }
+
+                        crypto.OnDecryptedWithPrimaryKey(protoId, messageId);
+                    }
+                    else
+                    {
+                        // Rekey 平滑轮换过渡窗口：写入独立明文缓冲避免首次尝试验签失败清零密文区，再尝试备用过渡密钥
+                        var secondarySeed = crypto.SecondaryCryptoSeed;
+                        var plainScratch = plainLen > 0 ? ArrayPool<byte>.Shared.Rent(plainLen) : Array.Empty<byte>();
+                        try
+                        {
+                            var plainDst = plainLen > 0 ? plainScratch.AsSpan(0, plainLen) : Span<byte>.Empty;
+                            var primaryOk = primaryCached is not null
+                                ? primaryCached.TryDecrypt(primarySeed, protoId, messageId, bodySpan, plainDst, _direction)
+                                : _options.AeadCipher.TryDecrypt(sessionKey, primarySeed, protoId, messageId, bodySpan, plainDst, _direction);
+                            if (primaryOk)
+                            {
+                                plainDst.CopyTo(bodySpan[..plainLen]);
+                                crypto.OnDecryptedWithPrimaryKey(protoId, messageId);
+                            }
+                            else if (secondaryCached is not null
+                                         ? secondaryCached.TryDecrypt(secondarySeed, protoId, messageId, bodySpan, plainDst, _direction)
+                                         : _options.AeadCipher.TryDecrypt(secondaryKey, secondarySeed, protoId, messageId, bodySpan, plainDst, _direction))
+                            {
+                                plainDst.CopyTo(bodySpan[..plainLen]);
+                                crypto.OnDecryptedWithSecondaryKey(protoId, messageId);
+                            }
+                            else
+                            {
+                                ArrayPool<byte>.Shared.Return(rented);
+                                _onCrcMismatch?.Invoke(protoId, messageId, expectedCrc, 0);
+                                return null;
+                            }
+                        }
+                        finally
+                        {
+                            if (plainScratch.Length > 0)
+                            {
+                                ArrayPool<byte>.Shared.Return(plainScratch);
+                            }
+                        }
+                    }
                 }
-                else if (crypto.CryptoSeed != 0)
+                else if (primarySeed != 0)
                 {
-                    _options.Cipher.Transform(bodySpan, crypto.CryptoSeed, messageId);
+                    _options.Cipher.Transform(bodySpan, primarySeed, messageId);
                 }
             }
 
@@ -201,7 +258,7 @@ public static class GamePacketEncoder
         EncodeToSpan(destination, protoId, messageId, payload, sessionSeed, options, sessionKey, PacketDirection.ClientToServer);
 
     /// <summary>
-    /// 将单条游戏数据包按显式传输方向（C→S / S→C）编码并加密写入目标字节切片中。
+    /// 将单条游戏数据包按显式传输方向（C→S / S→C）编码并加密写入目标字节切片中（支持可选的会话级缓存 <see cref="AesGcmSessionCipher"/> 避免每包重建原生句柄）。
     /// </summary>
     public static int EncodeToSpan(
         Span<byte> destination,
@@ -211,7 +268,8 @@ public static class GamePacketEncoder
         uint sessionSeed,
         ProtocolOptions options,
         ReadOnlySpan<byte> sessionKey,
-        PacketDirection direction)
+        PacketDirection direction,
+        AesGcmSessionCipher? cachedAesGcm = null)
     {
         byte[]? rentedCompBuf = null;
         var isCompressed = false;
@@ -257,7 +315,14 @@ public static class GamePacketEncoder
             var bodyDest = destination.Slice(ProtocolOptions.HeaderSize, wireBodyLen);
             if (useAead)
             {
-                options.AeadCipher!.Encrypt(sessionKey, sessionSeed, protoId, messageId, effectivePayload, bodyDest, direction);
+                if (cachedAesGcm is not null && options.AeadCipher is AesGcmPacketCipher)
+                {
+                    cachedAesGcm.Encrypt(sessionSeed, protoId, messageId, effectivePayload, bodyDest, direction);
+                }
+                else
+                {
+                    options.AeadCipher!.Encrypt(sessionKey, sessionSeed, protoId, messageId, effectivePayload, bodyDest, direction);
+                }
             }
             else
             {
@@ -331,7 +396,7 @@ public static class GamePacketEncoder
         EncodeSinglePooled(protoId, messageId, payload, sessionSeed, options, out rentedBuffer, sessionKey, PacketDirection.ClientToServer);
 
     /// <summary>
-    /// 将单条数据包按显式传输方向编码到从 <see cref="ArrayPool{T}.Shared"/> 租借的缓冲区中。
+    /// 将单条数据包按显式传输方向编码到从 <see cref="ArrayPool{T}.Shared"/> 租借的缓冲区中（支持会话级缓存 <see cref="AesGcmSessionCipher"/>）。
     /// </summary>
     public static int EncodeSinglePooled(
         ushort protoId,
@@ -341,12 +406,13 @@ public static class GamePacketEncoder
         ProtocolOptions options,
         out byte[] rentedBuffer,
         ReadOnlySpan<byte> sessionKey,
-        PacketDirection direction)
+        PacketDirection direction,
+        AesGcmSessionCipher? cachedAesGcm = null)
     {
         var useAead = options.AeadCipher is not null && !sessionKey.IsEmpty && payload.Length > 0;
         var totalLen = ProtocolOptions.HeaderSize + payload.Length + (useAead ? options.AeadCipher!.TagSize : 0);
         rentedBuffer = ArrayPool<byte>.Shared.Rent(totalLen);
-        return EncodeToSpan(rentedBuffer.AsSpan(0, totalLen), protoId, messageId, payload, sessionSeed, options, sessionKey, direction);
+        return EncodeToSpan(rentedBuffer.AsSpan(0, totalLen), protoId, messageId, payload, sessionSeed, options, sessionKey, direction, cachedAesGcm);
     }
 
     /// <summary>
@@ -370,7 +436,7 @@ public static class GamePacketEncoder
         EncodeBatchPooled(frames, sessionSeed, options, out rentedBuffer, sessionKey, PacketDirection.ClientToServer);
 
     /// <summary>
-    /// 将多条出站帧按显式传输方向（通常为 <see cref="PacketDirection.ServerToClient"/>）连续编码至池化合并缓冲区中。
+    /// 将多条出站帧按显式传输方向（通常为 <see cref="PacketDirection.ServerToClient"/>）连续编码至池化合并缓冲区中（支持会话级缓存 <see cref="AesGcmSessionCipher"/>）。
     /// </summary>
     public static int EncodeBatchPooled(
         ReadOnlySpan<OutboundFrame> frames,
@@ -378,7 +444,8 @@ public static class GamePacketEncoder
         ProtocolOptions options,
         out byte[] rentedBuffer,
         ReadOnlySpan<byte> sessionKey,
-        PacketDirection direction)
+        PacketDirection direction,
+        AesGcmSessionCipher? cachedAesGcm = null)
     {
         var aeadTag = options.AeadCipher is not null && !sessionKey.IsEmpty ? options.AeadCipher.TagSize : 0;
         var totalBytes = 0;
@@ -407,7 +474,8 @@ public static class GamePacketEncoder
                 sessionSeed,
                 options,
                 sessionKey,
-                direction);
+                direction,
+                cachedAesGcm);
         }
 
         return offset;

@@ -24,7 +24,7 @@ builder.UseOrleans(silo =>
     silo.ConfigurePixiuClustering(nodeConfig);
 });
 
-// 注册可扩展的业务协议分发器与战斗 WAL 结算处理器
+// 注册可扩展的业务协议分发器与占位结算处理器（生产资产结算请替换为 AdoNetTransactionalSettlementProcessorBase 派生类）
 var registry = new OuterPacketHandlerRegistry();
 builder.Services.AddSingleton(registry);
 builder.Services.AddSingleton<IOuterPacketHandlerRegistry>(registry);
