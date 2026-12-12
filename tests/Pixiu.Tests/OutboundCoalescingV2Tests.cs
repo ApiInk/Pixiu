@@ -13,6 +13,35 @@ namespace Pixiu.Gateway.Tests;
 
 public sealed class OutboundCoalescingV2Tests
 {
+    private static async Task<GatewayServer> StartGatewayWithRetryAsync(GatewayOptions options)
+    {
+        const int maxAttempts = 5;
+        for (var attempt = 1; ; attempt++)
+        {
+            var gw = new GatewayServer(options);
+            try
+            {
+                gw.Start();
+                return gw;
+            }
+            catch (SocketException ex) when (
+                ex.SocketErrorCode is SocketError.NoBufferSpaceAvailable or
+                                     SocketError.AddressAlreadyInUse or
+                                     SocketError.TryAgain)
+            {
+                // CI 上多组网络测试并行时可能瞬时耗尽临时端口/socket 缓冲；重建 GatewayServer 重试。
+                try { await gw.DisposeAsync(); } catch { }
+                if (attempt >= maxAttempts) throw;
+                await Task.Delay(100 * attempt);
+            }
+            catch
+            {
+                try { await gw.DisposeAsync(); } catch { }
+                throw;
+            }
+        }
+    }
+
     private static byte[] EncodeFrame(ushort protoId, uint msgId, ReadOnlySpan<byte> payload, uint seed)
     {
         var opts = new ProtocolOptions();
@@ -95,8 +124,7 @@ public sealed class OutboundCoalescingV2Tests
             Port = 0,
         });
 
-        await using var gw = new GatewayServer(gwOpts);
-        gw.Start();
+        await using var gw = await StartGatewayWithRetryAsync(gwOpts);
 
         var udpEp = gw.GetBoundEndPoint(TransportProtocol.Udp)!;
         using var udpClient = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
@@ -160,8 +188,7 @@ public sealed class OutboundCoalescingV2Tests
         gwOpts.Transport.Listeners.Add(new ListenEndpointOptions { Protocol = TransportProtocol.Tcp, Ip = "127.0.0.1", Port = 0 });
         gwOpts.Transport.Listeners.Add(new ListenEndpointOptions { Protocol = TransportProtocol.Udp, Ip = "127.0.0.1", Port = 0 });
 
-        await using var gw = new GatewayServer(gwOpts);
-        gw.Start();
+        await using var gw = await StartGatewayWithRetryAsync(gwOpts);
 
         var tcpEp = gw.GetBoundEndPoint(TransportProtocol.Tcp)!;
         var udpEp = gw.GetBoundEndPoint(TransportProtocol.Udp)!;
