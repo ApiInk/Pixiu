@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using Pixiu.Battle.Core;
 using Pixiu.Client;
@@ -32,6 +33,13 @@ namespace Pixiu.Gateway.Tests;
 /// </summary>
 public sealed class FinalSixCapabilitiesTests
 {
+    private static int GetFreeTcpPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
     [Fact]
     public async Task AdminHttp_BearerAuth_Maintenance_QueueLimits_SessionInspect_AndKick()
     {
@@ -244,13 +252,18 @@ public sealed class FinalSixCapabilitiesTests
         var traceHandler = new TraceCaptureOuterHandler();
         var registry = new OuterPacketHandlerRegistry().Register(16201, traceHandler);
 
-        var siloPort = 11411 + Random.Shared.Next(0, 500);
-        var gwPort = 30411 + Random.Shared.Next(0, 500);
+        var siloPort = GetFreeTcpPort();
+        var gwPort = GetFreeTcpPort();
+        var clusterSuffix = Guid.NewGuid().ToString("N");
 
         var builder = Host.CreateApplicationBuilder();
         builder.UseOrleans(silo =>
         {
-            silo.UseLocalhostClustering(siloPort: siloPort, gatewayPort: gwPort, serviceId: "PixiuFinalTest", clusterId: "pixiu-final");
+            silo.UseLocalhostClustering(
+                siloPort: siloPort,
+                gatewayPort: gwPort,
+                serviceId: $"PixiuFinalTest-{clusterSuffix}",
+                clusterId: $"pixiu-final-{clusterSuffix}");
         });
         builder.Services.AddSingleton<IOuterPacketHandlerRegistry>(registry);
         builder.Services.AddSingleton<ISettlementEventProcessor, DefaultSettlementEventProcessor>();

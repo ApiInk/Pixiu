@@ -373,7 +373,7 @@ public sealed class ProductionFix111Tests
                     services.AddSingleton(new ClusterDirectoryOptions
                     {
                         EvictionSweepInterval = TimeSpan.FromMilliseconds(50),
-                        StaleNodeTimeout = TimeSpan.FromMilliseconds(140)
+                        StaleNodeTimeout = TimeSpan.FromSeconds(5)
                     });
                     services.AddSingleton<ISettlementEventProcessor>(dbProcessor);
                 });
@@ -386,10 +386,11 @@ public sealed class ProductionFix111Tests
             var grains = host.Services.GetRequiredService<IGrainFactory>();
             var dir = grains.GetGrain<IClusterDirectoryGrain>(0);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var staleTs = now - TimeSpan.FromSeconds(10).TotalMilliseconds;
 
             await dir.UpsertNodeHeartbeatAsync(new ClusterNodeDto(
                 "battle-zombie", (byte)ClusterNodeRole.Battle, "127.0.0.1", 19001,
-                (byte)ClusterNodeStatus.Healthy, 0.1, 1.0, 0, 1, now));
+                (byte)ClusterNodeStatus.Healthy, 0.1, 1.0, 0, 1, (long)staleTs));
             await dir.TryRegisterSceneAsync(99001, "scene-zombie", "battle-zombie");
 
             await dir.UpsertNodeHeartbeatAsync(new ClusterNodeDto(
@@ -398,7 +399,7 @@ public sealed class ProductionFix111Tests
 
             await dir.UpsertNodeHeartbeatAsync(new ClusterNodeDto(
                 "silo-zombie", (byte)ClusterNodeRole.OuterSilo, "127.0.0.1", 19101,
-                (byte)ClusterNodeStatus.Healthy, 0.1, 1.0, 0, 0, now));
+                (byte)ClusterNodeStatus.Healthy, 0.1, 1.0, 0, 0, (long)staleTs));
             await dir.UpsertNodeHeartbeatAsync(new ClusterNodeDto(
                 "silo-alive", (byte)ClusterNodeRole.OuterSilo, "127.0.0.1", 19102,
                 (byte)ClusterNodeStatus.Healthy, 0.1, 1.0, 0, 0, now));
