@@ -202,6 +202,9 @@ public sealed class Hardening132GatewayCryptoTests
         // 合法所有者仍可正常重连
         var reconn = await victim.ReconnectTcpAsync("127.0.0.1", gwEp.Port);
         Assert.True(reconn.Success);
+        // ReconnectRes 先写入网卡，服务端随后才递增 SessionResumes；
+        // 客户端收到应答与指标递增跨线程竞争，必须等待而不是立即断言。
+        await WaitUntilAsync(() => gw.Metrics.SessionResumes >= 1L, "session resumes metric");
         Assert.Equal(1L, gw.Metrics.SessionResumes);
     }
 
