@@ -269,27 +269,41 @@ public sealed class AesGcmPacketCipher : IAeadPacketCipher
 }
 
 /// <summary>
-/// 会话级缓存的 AES-256-GCM AEAD 密码器，在会话生命周期内复用单个硬件 AES-NI 原生句柄。
+/// 会话级缓存的 AES-256-GCM AEAD 密码器，在会话生命周期内复用硬件 AES-NI 原生句柄（全双工线程安全）。
 /// </summary>
 /// <remarks>
 /// 彻底消除每包创建与销毁 Windows CNG / Linux OpenSSL 句柄的开销，实现热路径零堆分配与 5–10 倍更高的加解密吞吐性能。
+/// 加密与解密分别持有独立的底层 <see cref="AesGcm"/> 句柄与轻量 <see cref="Lock"/>，
+/// 既保证全双工收发零互斥竞争，又严格满足 Linux OpenSSL 3 下单个 <see cref="AesGcm"/> 实例不可并发调用的线程安全约束。
 /// 线协议 Nonce 与 AAD 构造规则与 <see cref="AesGcmPacketCipher"/> 完全一致。
 /// </remarks>
 public sealed class AesGcmSessionCipher : IDisposable
 {
-    private readonly AesGcm _aes;
+    private readonly AesGcm _encryptAes;
+    private readonly AesGcm _decryptAes;
+    private readonly Lock _encryptLock = new();
+    private readonly Lock _decryptLock = new();
 
     /// <summary>
-    /// 使用指定的 256 位会话密钥初始化并缓存底层 <see cref="AesGcm"/> 实例。
+    /// 使用指定的 256 位会话密钥初始化并缓存独立的加密/解密底层 <see cref="AesGcm"/> 实例。
     /// </summary>
     /// <param name="sessionKey">32 字节 AES-256 会话密钥。</param>
     public AesGcmSessionCipher(ReadOnlySpan<byte> sessionKey)
     {
-        _aes = new AesGcm(sessionKey, AesGcmPacketCipher.AuthTagBytes);
+        _encryptAes = new AesGcm(sessionKey, AesGcmPacketCipher.AuthTagBytes);
+        try
+        {
+            _decryptAes = new AesGcm(sessionKey, AesGcmPacketCipher.AuthTagBytes);
+        }
+        catch
+        {
+            _encryptAes.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
-    /// 使用缓存的硬件 AES-GCM 句柄执行零分配认证加密（默认按 <see cref="PacketDirection.ClientToServer"/> 方向构造 Nonce）。
+    /// 使用缓存的硬件 AES-GCM 句柄执行零分配认证加密（线程安全；默认按 <see cref="PacketDirection.ClientToServer"/> 方向构造 Nonce）。
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Encrypt(
@@ -303,11 +317,16 @@ public sealed class AesGcmSessionCipher : IDisposable
         Span<byte> nonce = stackalloc byte[AesGcmPacketCipher.NonceBytes];
         Span<byte> aad = stackalloc byte[6];
         AesGcmPacketCipher.BuildNonceAndAadShared(sessionSalt, protoId, messageId, direction, nonce, aad);
-        _aes.Encrypt(nonce, plaintext, ciphertextAndTag[..plaintext.Length], ciphertextAndTag.Slice(plaintext.Length, AesGcmPacketCipher.AuthTagBytes), aad);
+        var ciphertext = ciphertextAndTag[..plaintext.Length];
+        var tag = ciphertextAndTag.Slice(plaintext.Length, AesGcmPacketCipher.AuthTagBytes);
+        lock (_encryptLock)
+        {
+            _encryptAes.Encrypt(nonce, plaintext, ciphertext, tag, aad);
+        }
     }
 
     /// <summary>
-    /// 使用缓存的硬件 AES-GCM 句柄执行零分配认证解密与标签校验（默认按 <see cref="PacketDirection.ClientToServer"/> 方向构造 Nonce）。
+    /// 使用缓存的硬件 AES-GCM 句柄执行零分配认证解密与标签校验（线程安全；默认按 <see cref="PacketDirection.ClientToServer"/> 方向构造 Nonce）。
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryDecrypt(
@@ -325,9 +344,15 @@ public sealed class AesGcmSessionCipher : IDisposable
         Span<byte> nonce = stackalloc byte[AesGcmPacketCipher.NonceBytes];
         Span<byte> aad = stackalloc byte[6];
         AesGcmPacketCipher.BuildNonceAndAadShared(sessionSalt, protoId, messageId, direction, nonce, aad);
+        var ciphertext = ciphertextAndTag[..cipherLen];
+        var tag = ciphertextAndTag.Slice(cipherLen, AesGcmPacketCipher.AuthTagBytes);
+        var plainSlice = plaintext[..cipherLen];
         try
         {
-            _aes.Decrypt(nonce, ciphertextAndTag[..cipherLen], ciphertextAndTag.Slice(cipherLen, AesGcmPacketCipher.AuthTagBytes), plaintext[..cipherLen], aad);
+            lock (_decryptLock)
+            {
+                _decryptAes.Decrypt(nonce, ciphertext, tag, plainSlice, aad);
+            }
             return true;
         }
         catch (CryptographicException)
@@ -339,7 +364,17 @@ public sealed class AesGcmSessionCipher : IDisposable
     /// <summary>
     /// 释放缓存的底层原生 <see cref="AesGcm"/> 密码学句柄。
     /// </summary>
-    public void Dispose() => _aes.Dispose();
+    public void Dispose()
+    {
+        lock (_encryptLock)
+        {
+            _encryptAes.Dispose();
+        }
+        lock (_decryptLock)
+        {
+            _decryptAes.Dispose();
+        }
+    }
 }
 
 /// <summary>

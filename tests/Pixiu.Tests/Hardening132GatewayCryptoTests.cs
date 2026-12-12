@@ -578,6 +578,33 @@ public sealed class Hardening132GatewayCryptoTests
         Assert.Equal(GatewaySession.ServerPushSequenceFlag | 1u, reused);
     }
 
+    [Fact]
+    public void AesGcmSessionCipher_ConcurrentEncryptAndDecrypt_IsThreadSafeAcrossThreads()
+    {
+        var key = AesGcmPacketCipher.GenerateRandomKey();
+        const uint seed = 0x5566_7788u;
+        using var cipher = new AesGcmSessionCipher(key);
+
+        // 8 线程并发加密与解密同一会话句柄（覆盖 Linux OpenSSL 3 下 EVP_CIPHER_CTX 非线程安全回归）
+        Parallel.For(0, 8, worker =>
+        {
+            var plain = new byte[64];
+            var sealedBuf = new byte[plain.Length + AesGcmPacketCipher.AuthTagBytes];
+            var decBuf = new byte[plain.Length];
+            for (var i = 0; i < 400; i++)
+            {
+                var msgId = (uint)(worker * 10_000 + i + 1);
+                BinaryPrimitives.WriteInt32BigEndian(plain.AsSpan(0, 4), worker);
+                BinaryPrimitives.WriteInt32BigEndian(plain.AsSpan(4, 4), i);
+                var dir = (worker & 1) == 0 ? PacketDirection.ClientToServer : PacketDirection.ServerToClient;
+
+                cipher.Encrypt(seed, 10502, msgId, plain, sealedBuf, dir);
+                Assert.True(cipher.TryDecrypt(seed, 10502, msgId, sealedBuf, decBuf, dir));
+                Assert.True(plain.AsSpan().SequenceEqual(decBuf));
+            }
+        });
+    }
+
     // ════════════════════════════════════════════════════════════════════════
     // 辅助设施
     // ════════════════════════════════════════════════════════════════════════
