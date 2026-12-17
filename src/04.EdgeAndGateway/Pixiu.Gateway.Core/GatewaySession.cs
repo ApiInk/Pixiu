@@ -116,6 +116,13 @@ public sealed class GatewaySession : TransportSession, ISessionCryptoContext
     /// <summary>Rekey 过渡期使用新代际密钥验收的独立防重放窗口；提交时提升为当前窗口，避免代际序号从 1 重启时被旧窗口误杀。</summary>
     private ReplayWindow64 _pendingReplayWindow;
 
+    /// <summary>单会话重放拦截诊断日志限频状态（前 5 次必打，之后每 5 秒最多采样 1 条，严防恶意重放洪水打爆日志）。</summary>
+    private int _replayLogBurstCount;
+    private long _replayLogLastUtcMs;
+    private long _replayLogSuppressedCount;
+    private const int ReplayLogBurstLimit = 5;
+    private const long ReplayLogIntervalMs = 5_000;
+
     internal bool UsedPendingKeyForLastPacket => _lastPacketUsedPendingKey;
 
     /// <summary>服务端下行 31 位主动推送序号游标（实际线上发送时附加 <see cref="ServerPushSequenceFlag"/>），归属当前生效密钥的序号空间，在副通道上与主通道共享。</summary>
@@ -371,6 +378,39 @@ public sealed class GatewaySession : TransportSession, ISessionCryptoContext
         lock (owner._replayLock)
         {
             return owner.ReplayWindow;
+        }
+    }
+
+    /// <summary>
+    /// 在防重放锁内获取单会话限频日志采样槽位与当前滑动窗口高水位序号（前 5 次全量记录，之后每 5 秒最多采样 1 条并附带期间抑制条数）。
+    /// </summary>
+    /// <param name="usedPendingKey">是否读取 Rekey 过渡期新代际窗口高水位。</param>
+    /// <param name="windowMaxSeq">输出当前滑动窗口已接受的最大合法序号。</param>
+    /// <param name="suppressedCount">输出自上一条已打印日志以来被限频抑制的同类拦截条数。</param>
+    /// <returns>允许本次打印诊断日志返回 <see langword="true"/>；被限频抑制返回 <see langword="false"/>。</returns>
+    internal bool TryAcquireReplayLogSlot(bool usedPendingKey, out ulong windowMaxSeq, out long suppressedCount)
+    {
+        var owner = CryptoOwner;
+        var nowMs = Environment.TickCount64;
+        lock (owner._replayLock)
+        {
+            windowMaxSeq = usedPendingKey ? owner._pendingReplayWindow.MaxSequence : owner.ReplayWindow.MaxSequence;
+            if (owner._replayLogBurstCount < ReplayLogBurstLimit
+                || nowMs - owner._replayLogLastUtcMs >= ReplayLogIntervalMs)
+            {
+                if (owner._replayLogBurstCount < ReplayLogBurstLimit)
+                {
+                    owner._replayLogBurstCount++;
+                }
+                owner._replayLogLastUtcMs = nowMs;
+                suppressedCount = owner._replayLogSuppressedCount;
+                owner._replayLogSuppressedCount = 0;
+                return true;
+            }
+
+            owner._replayLogSuppressedCount++;
+            suppressedCount = 0;
+            return false;
         }
     }
 
@@ -907,6 +947,9 @@ public sealed class GatewaySession : TransportSession, ISessionCryptoContext
         {
             ReplayWindow.Reset();
             _pendingReplayWindow = default;
+            _replayLogBurstCount = 0;
+            _replayLogLastUtcMs = 0;
+            _replayLogSuppressedCount = 0;
         }
         _rateBucket?.Reset();
         IsAuthenticated = false;

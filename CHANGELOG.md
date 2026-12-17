@@ -8,6 +8,15 @@ All notable changes to **Pixiu (貔貅)** are documented in this file.
 
 ---
 
+## [1.3.3] - 2026-12-18（Gateway Anti-Replay Observability / 边缘网关防重放拦截可观测性增强）
+
+> **Patch Summary / 补丁概览**：
+> - **Gateway Anti-Replay Sampled Diagnostics (`Pixiu.Gateway`)**:
+>   - Added per-session rate-limited diagnostic logging (`[Gateway][ReplayDrop]`) across all anti-replay drop paths (`SlidingWindow`, `AeadWindow`, `AeadInvalidSeq`, `RekeyAck`, `RekeyAckInvalidEpoch`, `DuplicateAuthReq`, `DuplicateReconnectReq`).
+>   - Logs the first 5 drops per session immediately and rate-limits subsequent logs to at most 1 per 5 seconds with a `Suppressed` counter, preventing log-flooding DoS under replay attacks while surfacing `RoleId`, `SessionId`, `Protocol`, `Side`, `ProtoId`, `MsgId`, and `WindowMaxSeq` out of the box.
+
+---
+
 ## [1.3.2] - 2026-12-10（Post-Audit Deep Hardening: WAL/KCP/AEAD/ECS/Generator / 全仓深度审计修复与可靠性加固）
 
 > **Patch Summary / 补丁概览**：

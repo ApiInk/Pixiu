@@ -372,6 +372,7 @@ public sealed class GatewayServer : IAsyncDisposable
                         !session.TryAcceptInbound(packet.MessageId, session.UsedPendingKeyForLastPacket))
                     {
                         Metrics.OnReplayDropped();
+                        LogReplayDropSampled(session, "RekeyAck", packet.ProtoId, packet.MessageId, session.UsedPendingKeyForLastPacket);
                         return;
                     }
                 }
@@ -381,6 +382,7 @@ public sealed class GatewayServer : IAsyncDisposable
                     if (packet.MessageId == 0 || (packet.MessageId & GatewaySession.ServerPushSequenceFlag) != 0)
                     {
                         Metrics.OnReplayDropped();
+                        LogReplayDropSampled(session, "AeadInvalidSeq", packet.ProtoId, packet.MessageId, session.UsedPendingKeyForLastPacket);
                         return;
                     }
 
@@ -400,6 +402,7 @@ public sealed class GatewayServer : IAsyncDisposable
                     if (!session.TryAcceptInbound(packet.MessageId, session.UsedPendingKeyForLastPacket))
                     {
                         Metrics.OnReplayDropped();
+                        LogReplayDropSampled(session, "AeadWindow", packet.ProtoId, packet.MessageId, session.UsedPendingKeyForLastPacket);
                         return;
                     }
 
@@ -414,6 +417,7 @@ public sealed class GatewayServer : IAsyncDisposable
                     if (!session.TryAcceptInbound(packet.MessageId))
                     {
                         Metrics.OnReplayDropped();
+                        LogReplayDropSampled(session, "SlidingWindow", packet.ProtoId, packet.MessageId);
                         return;
                     }
                 }
@@ -498,6 +502,7 @@ public sealed class GatewayServer : IAsyncDisposable
                 if (session.IsAuthenticated)
                 {
                     Metrics.OnReplayDropped();
+                    LogReplayDropSampled(session, "DuplicateAuthReq", packet.ProtoId, packet.MessageId);
                     await session.CloseAsync(CloseReason.ProtocolError).ConfigureAwait(false);
                     return;
                 }
@@ -592,6 +597,7 @@ public sealed class GatewayServer : IAsyncDisposable
                 if (session.IsAuthenticated)
                 {
                     Metrics.OnReplayDropped();
+                    LogReplayDropSampled(session, "DuplicateReconnectReq", packet.ProtoId, packet.MessageId);
                     await session.CloseAsync(CloseReason.ProtocolError).ConfigureAwait(false);
                     return;
                 }
@@ -768,6 +774,7 @@ public sealed class GatewayServer : IAsyncDisposable
                 else
                 {
                     Metrics.OnReplayDropped();
+                    LogReplayDropSampled(session, "RekeyAckInvalidEpoch", packet.ProtoId, packet.MessageId, session.UsedPendingKeyForLastPacket);
                     await session.CloseAsync(CloseReason.ProtocolError).ConfigureAwait(false);
                 }
 
@@ -1226,5 +1233,39 @@ public sealed class GatewayServer : IAsyncDisposable
         catch (OperationCanceledException)
         {
         }
+    }
+
+    /// <summary>
+    /// 输出单会话限频采样后的防重放拦截诊断日志（前 5 次必打，之后每 5 秒最多采样 1 条并附带期间抑制数，
+    /// 同时输出当前滑动窗口高水位序号 <c>WindowMaxSeq</c>，兼顾零盲猜排障与抗日志洪水攻击）。
+    /// </summary>
+    private void LogReplayDropSampled(
+        GatewaySession session,
+        string reason,
+        ushort protoId,
+        uint messageId,
+        bool usedPendingKey = false)
+    {
+        if (!_logger.IsEnabled(LogLevel.Warning))
+        {
+            return;
+        }
+
+        if (!session.TryAcquireReplayLogSlot(usedPendingKey, out var windowMaxSeq, out var suppressed))
+        {
+            return;
+        }
+
+        _logger.LogWarning(
+            "[Gateway][ReplayDrop] Reason={Reason}, RoleId={RoleId}, SessionId={SessionId}, Protocol={Protocol}, Side={IsSide}, ProtoId={ProtoId}, MsgId={MsgId}, WindowMaxSeq={WindowMaxSeq}, Suppressed={Suppressed}",
+            reason,
+            session.RoleId,
+            session.SessionId,
+            session.Protocol,
+            session.IsSideChannel,
+            protoId,
+            messageId,
+            windowMaxSeq,
+            suppressed);
     }
 }
