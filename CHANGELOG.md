@@ -8,6 +8,17 @@ All notable changes to **Pixiu (貔貅)** are documented in this file.
 
 ---
 
+## [1.3.5] - 2026-12-23（Cluster Directory Scene Route Unregister / 集群目录场景路由注销）
+
+> **Patch Summary / 补丁概览**：
+> - **`IClusterDirectoryGrain.UnregisterSceneAsync` (`Pixiu.Outer.Abstractions` / `Pixiu.Outer.Grains`)**:
+>   - Exposed the existing core `ISceneDirectory.UnregisterScene` primitive through the Orleans control-plane grain as `ValueTask<bool> UnregisterSceneAsync(long sceneId, long expectedEpoch = -1)`, enabling business layers to recycle drained scene instances (e.g. dynamic map lines / dungeon instances) and reuse scene IDs.
+>   - Supports optional `OwnerEpoch` CAS (`expectedEpoch >= 0`) so callers never remove a route that was concurrently transferred via `TryTransferSceneAsync` or re-registered; negative epoch performs an unconditional unregister.
+>   - Successful unregisters refresh the configured `IClusterDirectoryStateStore` snapshot so the removal survives directory-silo failover.
+>   - 将核心层已有的 `UnregisterScene` 能力通过控制面 Grain 暴露，业务侧可在场景排空并卸载后回收路由、复用场景 ID（动态分线 / 副本实例）；支持 `OwnerEpoch` CAS 防误删，成功后同步刷新持久化快照。新增 `ClusterDirectorySceneUnregisterTests` 回归测试。
+
+---
+
 ## [1.3.4] - 2026-12-23（Sharded Concurrent WAL Outbox Relay & Batch Commit / WAL 发件箱原生多分片并发投递与批量提交）
 
 > **Patch Summary / 补丁概览**：

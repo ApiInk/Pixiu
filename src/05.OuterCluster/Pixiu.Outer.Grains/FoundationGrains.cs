@@ -438,6 +438,14 @@ public sealed class ClusterDirectoryGrain : Grain, IClusterDirectoryGrain
         ValueTask.FromResult(_scenes.TryGetScene(sceneId, out var entry) && entry is not null ? ToDto(entry) : null);
 
     /// <inheritdoc />
+    public async ValueTask<bool> UnregisterSceneAsync(long sceneId, long expectedEpoch = -1)
+    {
+        var ok = _scenes.UnregisterScene(sceneId, expectedEpoch);
+        if (ok) await PersistSnapshotIfConfiguredAsync();
+        return ok;
+    }
+
+    /// <inheritdoc />
     public async ValueTask<SceneRouteDto?> TryTransferSceneAsync(long sceneId, string newBattleNodeId, long expectedEpoch)
     {
         var ok = _scenes.TryTransferScene(sceneId, newBattleNodeId, expectedEpoch, out var updated);

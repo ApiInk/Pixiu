@@ -341,6 +341,19 @@ public interface IClusterDirectoryGrain : IGrainWithIntegerKey
     ValueTask<SceneRouteDto?> GetSceneRouteAsync(long sceneId);
 
     /// <summary>
+    /// 注销指定场景实例的路由记录（场景回收/卸载后调用），支持可选的 <c>OwnerEpoch</c> CAS 校验。
+    /// <para>
+    /// 典型用法：业务侧完成场景排空并在战斗节点卸载场景后，携带先前 <see cref="GetSceneRouteAsync"/> 读到的
+    /// <see cref="SceneRouteDto.OwnerEpoch"/> 调用本方法，避免误删在此期间已被 <see cref="TryTransferSceneAsync"/> 迁移或重新注册的路由。
+    /// 成功注销后若配置了持久化状态存储，会同步刷新目录快照。
+    /// </para>
+    /// </summary>
+    /// <param name="sceneId">场景实例数值 ID。</param>
+    /// <param name="expectedEpoch">预期纪元号；传入负值（默认 <c>-1</c>）表示无条件注销，传入非负值时仅当当前纪元匹配才移除。</param>
+    /// <returns>成功注销返回 <see langword="true"/>；路由不存在或纪元不匹配返回 <see langword="false"/>。</returns>
+    ValueTask<bool> UnregisterSceneAsync(long sceneId, long expectedEpoch = -1);
+
+    /// <summary>
     /// 使用 <c>OwnerEpoch</c> CAS 校验尝试将场景归属权原子迁移至新的战斗节点。
     /// </summary>
     /// <param name="sceneId">待迁移的场景实例 ID。</param>
