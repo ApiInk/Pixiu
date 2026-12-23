@@ -233,6 +233,21 @@ public interface IWalOutbox : IDisposable
     void MarkCommitted(long eventId);
 
     /// <summary>
+    /// 批量追加多条提交检查点（CommitCheckpoint）记录；支持单次持锁与批量直写以降低多分片并发投递下的锁竞争。
+    /// </summary>
+    /// <param name="eventIds">已确认提交的事件 ID 切片。</param>
+    /// <param name="committedCount">已成功持久化到 WAL 的前导条数（即使中途发生 I/O 异常也准确反映已完成部分）。</param>
+    void MarkCommittedBatch(ReadOnlySpan<long> eventIds, out int committedCount)
+    {
+        committedCount = 0;
+        for (var i = 0; i < eventIds.Length; i++)
+        {
+            MarkCommitted(eventIds[i]);
+            committedCount = i + 1;
+        }
+    }
+
+    /// <summary>
     /// 刷新底层文件至操作系统内核缓存，可选强制同步落盘（<c>fsync</c>）。
     /// </summary>
     void Flush(bool flushToDisk = false);

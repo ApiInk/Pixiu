@@ -8,6 +8,17 @@ All notable changes to **Pixiu (貔貅)** are documented in this file.
 
 ---
 
+## [1.3.4] - 2026-12-23（Sharded Concurrent WAL Outbox Relay & Batch Commit / WAL 发件箱原生多分片并发投递与批量提交）
+
+> **Patch Summary / 补丁概览**：
+> - **Sharded Concurrent `WalOutboxRelay` & Explicit GroupCommit Fsync Ownership (`Pixiu.Core`)**:
+>   - Added `WalOutboxRelayOptions.DeliveryShardCount` (default `1` for full backward compatibility) and `ShardKeySelector` (default `SceneId`), enabling concurrent per-shard delivery pumps with strict per-key FIFO ordering, front-of-queue retry on failure, and shard-isolated backoff without head-of-line blocking across keys.
+>   - Guaranteed single `IWalOutbox.RecoverUncommitted` execution on `Start()` across all shards, unified `DrainAsync` / `StopAsync` / `DisposeAsync` lifecycle (plus optional `DisposeWalOnDispose`), `EnqueueBatch`, aggregate `GetMetrics()`, and per-shard `GetShardMetrics()`.
+>   - Added `WalGroupCommitFsyncOwner` (`Auto` / `Relay` / `External` / `None`) so callers using external coalescing ingest pipelines can explicitly own GroupCommit `fsync` without per-shard redundant `Flush(true)` contention on the WAL write lock.
+>   - Added `IWalOutbox.MarkCommittedBatch(ReadOnlySpan<long>, out int)` with a single-lock contiguous batch write override in `SegmentedWalOutbox`, reducing `_writeLock` contention under multi-shard concurrency while preserving exact partial-progress reporting on I/O faults.
+
+---
+
 ## [1.3.3] - 2026-12-18（Gateway Anti-Replay Observability / 边缘网关防重放拦截可观测性增强）
 
 > **Patch Summary / 补丁概览**：

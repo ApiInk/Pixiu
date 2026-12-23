@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using Microsoft.Win32.SafeHandles;
 
@@ -280,6 +281,118 @@ public sealed class SegmentedWalOutbox : IWalOutbox
             }
 
             EvacuateStaleSealedSegmentsLocked(forceAllSealed: false);
+        }
+    }
+
+    /// <inheritdoc />
+    public void MarkCommittedBatch(ReadOnlySpan<long> eventIds, out int committedCount)
+    {
+        committedCount = 0;
+        if (eventIds.IsEmpty)
+        {
+            return;
+        }
+
+        if (eventIds.Length == 1)
+        {
+            MarkCommitted(eventIds[0]);
+            committedCount = 1;
+            return;
+        }
+
+        lock (_writeLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            EnsureNoUnrecoveredCorruptedTailLocked();
+
+            var maxChunkRecords = Math.Min(eventIds.Length, 256);
+            var rented = ArrayPool<byte>.Shared.Rent(maxChunkRecords * RecordSize);
+            List<long>? sealedToDelete = null;
+            try
+            {
+                var idx = 0;
+                while (idx < eventIds.Length)
+                {
+                    if (_activeBytes >= _segmentMaxBytes)
+                    {
+                        RollToNextSegmentLocked();
+                    }
+
+                    var remainingInSeg = (int)Math.Max(1, (_segmentMaxBytes - _activeBytes + RecordSize - 1) / RecordSize);
+                    var chunkCount = Math.Min(eventIds.Length - idx, Math.Min(maxChunkRecords, remainingInSeg));
+
+                    for (var j = 0; j < chunkCount; j++)
+                    {
+                        var commitRec = new WalOutboxRecord(eventIds[idx + j], 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                        WalRecordBinaryCodec.EncodeRecord(
+                            rented.AsSpan(j * RecordSize, RecordSize),
+                            WalRecordBinaryCodec.TypeCommit,
+                            in commitRec);
+                    }
+
+                    var bytesToWrite = chunkCount * RecordSize;
+                    RandomAccess.Write(_activeHandle, rented.AsSpan(0, bytesToWrite), _activeBytes);
+                    _activeBytes += bytesToWrite;
+                    _segments[_activeSegmentId].ByteLength = _activeBytes;
+                    if (_fsyncOnWrite)
+                    {
+                        RandomAccess.FlushToDisk(_activeHandle);
+                    }
+
+                    Interlocked.Add(ref _committedCount, chunkCount);
+
+                    for (var j = 0; j < chunkCount; j++)
+                    {
+                        var eventId = eventIds[idx + j];
+                        if (_uncommitted.Remove(eventId, out var entry) &&
+                            _segments.TryGetValue(entry.SegmentId, out var seg))
+                        {
+                            seg.PendingEventIds.Remove(eventId);
+                            if (entry.SegmentId != _activeSegmentId && seg.PendingEventIds.Count == 0)
+                            {
+                                sealedToDelete ??= new List<long>();
+                                sealedToDelete.Add(entry.SegmentId);
+                            }
+                        }
+                    }
+
+                    idx += chunkCount;
+                    committedCount = idx;
+                }
+
+                if (sealedToDelete is { Count: > 0 })
+                {
+                    // 提交检查点所在的活动段必须先落稳，才能删除仍持有旧 append 的封口段。
+                    if (!_fsyncOnWrite)
+                    {
+                        RandomAccess.FlushToDisk(_activeHandle);
+                    }
+
+                    var deletedAny = false;
+                    for (var i = 0; i < sealedToDelete.Count; i++)
+                    {
+                        var segId = sealedToDelete[i];
+                        if (_segments.TryGetValue(segId, out var seg) &&
+                            segId != _activeSegmentId &&
+                            seg.PendingEventIds.Count == 0)
+                        {
+                            DeleteSealedSegmentLocked(segId, syncDir: false);
+                            deletedAny = true;
+                        }
+                    }
+
+                    if (deletedAny)
+                    {
+                        PosixDirectorySync.TrySyncDirectory(_directory);
+                    }
+                }
+
+                EvacuateStaleSealedSegmentsLocked(forceAllSealed: false);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
         }
     }
 
